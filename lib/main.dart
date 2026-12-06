@@ -57,6 +57,7 @@ class GalleryEntry {
 }
 
 class AccountInfo {
+  final String key;
   final bool loggedIn;
   final String name;
   final String email;
@@ -68,6 +69,7 @@ class AccountInfo {
   final int canClaimPoints;
 
   const AccountInfo({
+    this.key = '',
     this.loggedIn = false,
     this.name = '',
     this.email = '',
@@ -93,6 +95,7 @@ class AccountInfo {
 
     final rawPlan = (map['planName'] ?? 'free').toString();
     return AccountInfo(
+      key: (map['key'] ?? '').toString(),
       loggedIn: map['loggedIn'] == true,
       name: (map['name'] ?? '').toString(),
       email: (map['email'] ?? '').toString(),
@@ -106,6 +109,71 @@ class AccountInfo {
   }
 }
 
+class SavedAccountInfo {
+  final String key;
+  final String name;
+  final String email;
+  final String planName;
+  final int points;
+  final int freePoints;
+  final bool claimedPoints;
+  final int claimedDays;
+  final int canClaimPoints;
+  final bool isActive;
+  final bool expired;
+
+  const SavedAccountInfo({
+    required this.key,
+    this.name = '',
+    this.email = '',
+    this.planName = 'free',
+    this.points = 0,
+    this.freePoints = 0,
+    this.claimedPoints = false,
+    this.claimedDays = 0,
+    this.canClaimPoints = 0,
+    this.isActive = false,
+    this.expired = false,
+  });
+
+  int get totalCredits => points + freePoints;
+  String get displayName =>
+      name.isNotEmpty ? name : (email.isNotEmpty ? email : 'Tài khoản');
+
+  factory SavedAccountInfo.fromMap(Map<String, dynamic> map) {
+    int parseInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      if (v is String) return int.tryParse(v) ?? 0;
+      return 0;
+    }
+
+    final rawPlan = (map['planName'] ?? 'free').toString();
+    return SavedAccountInfo(
+      key: (map['key'] ?? '').toString(),
+      name: (map['name'] ?? '').toString(),
+      email: (map['email'] ?? '').toString(),
+      planName: rawPlan.isEmpty ? 'free' : rawPlan,
+      points: parseInt(map['points']),
+      freePoints: parseInt(map['freePoints']),
+      claimedPoints: map['claimedPoints'] == true,
+      claimedDays: parseInt(map['claimedDays']),
+      canClaimPoints: parseInt(map['canClaimPoints']),
+      isActive: map['isActive'] == true,
+      expired: map['expired'] == true,
+    );
+  }
+}
+
+class _AccountSyncResult {
+  final AccountInfo active;
+  final List<SavedAccountInfo> saved;
+  const _AccountSyncResult({
+    required this.active,
+    required this.saved,
+  });
+}
+
 class WebAutoSwapScreen extends StatefulWidget {
   const WebAutoSwapScreen({super.key});
 
@@ -117,6 +185,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     with WidgetsBindingObserver {
   static const String _targetUrl = 'https://aifaceswap.io/';
   static const String _albumName = 'AIFaceSwap_Auto';
+  static const String _prefsStorageKey = 'faceswap_auto_prefs_v1';
   static const String _mobileUserAgent =
       'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
   static const MethodChannel _galleryChannel =
@@ -139,10 +208,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   String _statusLog = 'Sẵn sàng';
 
   AccountInfo _account = const AccountInfo();
+  List<SavedAccountInfo> _savedAccounts = [];
   bool _isRefreshingAccount = false;
+  bool _isSyncingStartup = false;
   bool _isLoginWebMode = false;
   bool _hitNeedLogin = false;
   bool _autoUseCredits = true;
+  bool _autoDailyCheckIn = true;
+  bool _prefsLoaded = false;
+  String _lastAutoCheckInUtcDate = '';
   Timer? _loginWatchTimer;
 
   @override
@@ -163,6 +237,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _loadAppGallery();
+      unawaited(_runStartupSyncAndAutoCheckIn());
     }
   }
 
@@ -425,40 +500,280 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     await Future.delayed(const Duration(milliseconds: 1200));
   }
 
-  Future<AccountInfo> _refreshAccountState({bool verifyWithServer = false}) async {
-    if (_webController == null || _isRefreshingAccount) return _account;
+  static const String _accountJsHelpers = r"""
+    const SAVED_KEY = 'faceswap_auto_saved_accounts_v1';
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    function getStore() {
+      return (window.useUserStore && window.pinia)
+        ? window.useUserStore(window.pinia)
+        : null;
+    }
+    function accountKey(user, token) {
+      const email = (user && user.email ? String(user.email) : '').trim().toLowerCase();
+      if (email) return 'email:' + email;
+      const uid = user && (user.id ?? user.uid ?? user.user_id);
+      if (uid !== undefined && uid !== null && String(uid).trim() !== '') {
+        return 'uid:' + String(uid).trim();
+      }
+      return 'tok:' + String(token || '').slice(0, 16);
+    }
+    function getClaimList(store) {
+      if (store && store.globalConfig && Array.isArray(store.globalConfig.claim_points_list)) {
+        return store.globalConfig.claim_points_list;
+      }
+      if (window.configData && Array.isArray(window.configData.claim_points_list)) {
+        return window.configData.claim_points_list;
+      }
+      try {
+        const cfg = window.CommonHistory ? window.CommonHistory.getItem('globalConfig') : null;
+        if (cfg && Array.isArray(cfg.claim_points_list)) return cfg.claim_points_list;
+      } catch (_) {}
+      return null;
+    }
+    function calcCanClaim(u, claimList) {
+      if (!u || typeof u !== 'object') return 0;
+      if (!u.email && !u.name && !u.id && !u.uid && !u.user_id) return 0;
+      const rawMax = u.max_free_points;
+      const maxFree = (rawMax !== undefined && rawMax !== null) ? (Number(rawMax) || 0) : 150;
+      const freePts = Number(u.free_points ?? 0) || 0;
+      const remaining = maxFree - freePts;
+      if (remaining <= 0) return 0;
+      let dayIdx = u.claimed_points
+        ? Number(u.claimed_days || 0)
+        : (Number(u.claimed_days || 0) + 1);
+      if (dayIdx < 1) dayIdx = 1;
+      if (dayIdx > 4) dayIdx = 5;
+      let dayReward = 15;
+      if (Array.isArray(claimList) && claimList.length >= dayIdx) {
+        dayReward = Number(claimList[dayIdx - 1] ?? 15) || 15;
+      }
+      return remaining > dayReward ? dayReward : remaining;
+    }
+    function loadSaved() {
+      try {
+        const raw = localStorage.getItem(SAVED_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+    function writeSaved(list) {
+      try {
+        localStorage.setItem(SAVED_KEY, JSON.stringify(list));
+      } catch (_) {}
+    }
+    function upsertSaved(list, user, token, claimList, expiredFlag) {
+      if (!token) return list;
+      const u = user || {};
+      const key = accountKey(u, token);
+      const idx = list.findIndex((a) =>
+        a.key === key || (a.token && a.token === token)
+      );
+      const prev = idx >= 0 ? list[idx] : {};
+      const entry = {
+        key: key,
+        token: String(token),
+        name: String(u.name || prev.name || ''),
+        email: String(u.email || prev.email || ''),
+        planName: String(u.plan_name || prev.planName || 'free'),
+        points: Number(u.points ?? prev.points ?? 0) || 0,
+        freePoints: Number(u.free_points ?? prev.freePoints ?? 0) || 0,
+        claimedPoints: Boolean(u.claimed_points),
+        claimedDays: Number(u.claimed_days || 0) || 0,
+        canClaimPoints: calcCanClaim(u, claimList),
+        expired: Boolean(expiredFlag),
+        updatedAt: Date.now()
+      };
+      if (idx >= 0) {
+        list[idx] = entry;
+      } else {
+        list.push(entry);
+      }
+      return list;
+    }
+    async function fetchVerifyToken(token) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 6000);
+      try {
+        const themeEl = document.getElementById('theme-version');
+        const themeVer = themeEl ? (themeEl.getAttribute('data-kt-theme-version') || '') : '';
+        const headers = {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'Authorization': 'Bearer ' + token,
+          'X-code': String(Date.now())
+        };
+        if (themeVer) headers['theme-version'] = themeVer;
+        const resp = await window.fetch('/api/verify_token', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: headers,
+          signal: ctrl.signal
+        });
+        if (resp.status === 401) {
+          return { status: 401, ok: false, json: null };
+        }
+        let json = null;
+        try { json = await resp.json(); } catch (_) {}
+        return { status: resp.status, ok: resp.ok, json: json };
+      } catch (err) {
+        return { status: 0, ok: false, json: null, error: String(err) };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    function buildSyncResult(store, token, user, list, claimList) {
+      const u = user || {};
+      const activeKey = token ? accountKey(u, token) : '';
+      const points = Number(store ? (store.points ?? u.points ?? 0) : (u.points ?? 0)) || 0;
+      const freePoints = Number(store ? (store.free_points ?? u.free_points ?? 0) : (u.free_points ?? 0)) || 0;
+      const canClaim = token
+        ? (Number(store ? (store.canClaimPoints ?? calcCanClaim(u, claimList)) : calcCanClaim(u, claimList)) || 0)
+        : 0;
+      const active = {
+        key: activeKey,
+        loggedIn: Boolean(token),
+        name: String(u.name || ''),
+        email: String(u.email || ''),
+        planName: String(u.plan_name || 'free'),
+        points: points,
+        freePoints: freePoints,
+        claimedPoints: Boolean(u.claimed_points),
+        claimedDays: Number(u.claimed_days || 0) || 0,
+        canClaimPoints: canClaim
+      };
+      const saved = list.map((acc) => ({
+        key: String(acc.key || ''),
+        name: String(acc.name || ''),
+        email: String(acc.email || ''),
+        planName: String(acc.planName || 'free'),
+        points: Number(acc.points || 0) || 0,
+        freePoints: Number(acc.freePoints || 0) || 0,
+        claimedPoints: Boolean(acc.claimedPoints),
+        claimedDays: Number(acc.claimedDays || 0) || 0,
+        canClaimPoints: Number(acc.canClaimPoints || 0) || 0,
+        isActive: Boolean(token && (acc.key === activeKey || (acc.token && acc.token === token))),
+        expired: Boolean(acc.expired)
+      }));
+      return { active: active, saved: saved };
+    }
+  """;
+
+  Future<void> _loadAccountPrefs() async {
+    if (_webController == null) return;
+    try {
+      final raw = await _webController!.evaluateJavascript(
+        source: "localStorage.getItem('$_prefsStorageKey') || ''",
+      );
+      if (!mounted) return;
+      if (raw is String && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          setState(() {
+            if (decoded.containsKey('autoUseCredits')) {
+              _autoUseCredits = decoded['autoUseCredits'] == true;
+            }
+            if (decoded.containsKey('autoDailyCheckIn')) {
+              _autoDailyCheckIn = decoded['autoDailyCheckIn'] != false;
+            }
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveAccountPrefs() async {
+    if (_webController == null) return;
+    try {
+      final payload = jsonEncode({
+        'autoUseCredits': _autoUseCredits,
+        'autoDailyCheckIn': _autoDailyCheckIn,
+      });
+      await _webController!.evaluateJavascript(
+        source:
+            "try { localStorage.setItem('$_prefsStorageKey', ${jsonEncode(payload)}); } catch (_) {}",
+      );
+    } catch (_) {}
+  }
+
+  _AccountSyncResult _applySyncPayload(Map<String, dynamic> payload) {
+    final rawActive = payload['active'];
+    final nextActive = rawActive is Map<String, dynamic>
+        ? AccountInfo.fromMap(rawActive)
+        : (rawActive is Map
+            ? AccountInfo.fromMap(Map<String, dynamic>.from(rawActive))
+            : const AccountInfo());
+    final rawSaved = payload['saved'];
+    final List<SavedAccountInfo> nextSaved = [];
+    if (rawSaved is List) {
+      for (final item in rawSaved) {
+        if (item is Map<String, dynamic>) {
+          nextSaved.add(SavedAccountInfo.fromMap(item));
+        } else if (item is Map) {
+          nextSaved.add(
+              SavedAccountInfo.fromMap(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    if (mounted) {
+      setState(() {
+        _account = nextActive;
+        _savedAccounts = nextSaved;
+        if (nextActive.loggedIn) {
+          _hitNeedLogin = false;
+        }
+      });
+    }
+    return _AccountSyncResult(active: nextActive, saved: nextSaved);
+  }
+
+  Future<_AccountSyncResult> _refreshAccountState({
+    bool verifyWithServer = false,
+  }) async {
+    if (_webController == null || _isRefreshingAccount) {
+      return _AccountSyncResult(active: _account, saved: _savedAccounts);
+    }
     _isRefreshingAccount = true;
     try {
-      const String jsBody = r"""
-        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const String jsBody = _accountJsHelpers +
+          r"""
         if (document.readyState !== 'complete') {
           for (let k = 0; k < 6; k++) {
             if (document.readyState === 'complete') break;
             await sleep(250);
           }
         }
-        let store = (window.useUserStore && window.pinia)
-          ? window.useUserStore(window.pinia)
-          : null;
+        let store = getStore();
         let token = (store && store.id_token) ||
           (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
           '';
-        if (verifyWithServer && token && window.MYGLOBAL && window.MYGLOBAL.verify_axios) {
-          try {
-            const res = await Promise.race([
-              window.MYGLOBAL.verify_axios({
-                method: 'post',
-                url: '/api/verify_token'
-              }),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 6000))
-            ]);
-            if (res && res.code == 200 && store && typeof store.onSignIn === 'function') {
-              store.onSignIn(res, 'verify_token');
+        if (verifyWithServer && token) {
+          const r = await fetchVerifyToken(token);
+          if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+            if (!r.json.data.api_token) r.json.data.api_token = token;
+            if (store && typeof store.onSignIn === 'function') {
+              store.onSignIn(r.json, 'verify_token');
+            } else if (window.CommonHistory) {
+              window.CommonHistory.setItem('id_token', r.json.data.api_token);
+              window.CommonHistory.setItem('user', r.json.data);
             }
-          } catch (_) {}
-          store = (window.useUserStore && window.pinia)
-            ? window.useUserStore(window.pinia)
-            : store;
+          } else if (r.status === 401) {
+            const expiredUser = (store && store.user && Object.keys(store.user).length > 0)
+              ? store.user
+              : ((window.CommonHistory && window.CommonHistory.getItem('user')) || {});
+            let list = loadSaved();
+            list = upsertSaved(list, expiredUser, token, getClaimList(store), true);
+            writeSaved(list);
+            if (store && typeof store.onSignOut === 'function') {
+              store.onSignOut();
+            } else if (window.CommonHistory) {
+              window.CommonHistory.removeItem('id_token');
+              window.CommonHistory.removeItem('user');
+            }
+          }
+          store = getStore();
           token = (store && store.id_token) ||
             (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
             '';
@@ -466,45 +781,333 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         const user = (store && store.user && Object.keys(store.user).length > 0)
           ? store.user
           : ((window.CommonHistory && window.CommonHistory.getItem('user')) || {});
-        const points = Number(store ? (store.points ?? user.points ?? 0) : (user.points ?? 0)) || 0;
-        const freePoints = Number(store ? (store.free_points ?? user.free_points ?? 0) : (user.free_points ?? 0)) || 0;
-        const canClaimPoints = Number(store ? (store.canClaimPoints ?? 0) : 0) || 0;
-        return JSON.stringify({
-          loggedIn: Boolean(token),
-          name: String(user.name || ''),
-          email: String(user.email || ''),
-          planName: String(user.plan_name || 'free'),
-          points: points,
-          freePoints: freePoints,
-          claimedPoints: Boolean(user.claimed_points),
-          claimedDays: Number(user.claimed_days || 0) || 0,
-          canClaimPoints: canClaimPoints
-        });
+        const claimList = getClaimList(store);
+        let list = loadSaved();
+        if (token) {
+          list = upsertSaved(list, user, token, claimList, false);
+          writeSaved(list);
+        }
+        return JSON.stringify(buildSyncResult(store, token, user, list, claimList));
       """;
       final CallAsyncJavaScriptResult? res =
           await _webController!.callAsyncJavaScript(
         functionBody: jsBody,
         arguments: {'verifyWithServer': verifyWithServer},
       );
-      if (!mounted || res == null || res.error != null) return _account;
+      if (!mounted || res == null || res.error != null) {
+        return _AccountSyncResult(active: _account, saved: _savedAccounts);
+      }
       if (res.value is String) {
         final decoded = jsonDecode(res.value as String);
         if (decoded is Map<String, dynamic>) {
-          final next = AccountInfo.fromMap(decoded);
-          setState(() {
-            _account = next;
-            if (next.loggedIn) {
-              _hitNeedLogin = false;
-            }
-          });
-          return next;
+          return _applySyncPayload(decoded);
         }
       }
     } catch (_) {
     } finally {
       _isRefreshingAccount = false;
     }
-    return _account;
+    return _AccountSyncResult(active: _account, saved: _savedAccounts);
+  }
+
+  Future<_AccountSyncResult> _checkAllSavedAccountsCredits() async {
+    if (_webController == null) {
+      return _AccountSyncResult(active: _account, saved: _savedAccounts);
+    }
+    try {
+      const String jsBody = _accountJsHelpers +
+          r"""
+        let store = getStore();
+        let activeToken = (store && store.id_token) ||
+          (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
+          '';
+        let activeUser = (store && store.user && Object.keys(store.user).length > 0)
+          ? store.user
+          : ((window.CommonHistory && window.CommonHistory.getItem('user')) || {});
+        const claimList = getClaimList(store);
+        let list = loadSaved();
+        if (activeToken) {
+          list = upsertSaved(list, activeUser, activeToken, claimList, false);
+        }
+        const activeKey = activeToken ? accountKey(activeUser, activeToken) : '';
+
+        for (let idx = 0; idx < list.length; idx++) {
+          const acc = list[idx];
+          if (!acc || !acc.token) continue;
+          const origToken = acc.token;
+          const r = await fetchVerifyToken(origToken);
+          if (r.status === 401) {
+            acc.expired = true;
+            acc.updatedAt = Date.now();
+          } else if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+            const d = r.json.data;
+            if (!d.api_token) d.api_token = origToken;
+            const newKey = accountKey(d, d.api_token);
+            acc.key = newKey;
+            acc.token = String(d.api_token);
+            acc.name = String(d.name || acc.name || '');
+            acc.email = String(d.email || acc.email || '');
+            acc.planName = String(d.plan_name || acc.planName || 'free');
+            acc.points = Number(d.points ?? acc.points ?? 0) || 0;
+            acc.freePoints = Number(d.free_points ?? acc.freePoints ?? 0) || 0;
+            acc.claimedPoints = Boolean(d.claimed_points);
+            acc.claimedDays = Number(d.claimed_days || 0) || 0;
+            acc.canClaimPoints = calcCanClaim(d, claimList);
+            acc.expired = false;
+            acc.updatedAt = Date.now();
+            if (activeToken && (origToken === activeToken || newKey === activeKey)) {
+              if (store && typeof store.onSignIn === 'function') {
+                store.onSignIn(r.json, 'verify_token');
+              } else if (window.CommonHistory) {
+                window.CommonHistory.setItem('id_token', d.api_token);
+                window.CommonHistory.setItem('user', d);
+              }
+              activeToken = d.api_token;
+              activeUser = d;
+            }
+          }
+          if (idx < list.length - 1) {
+            await sleep(200);
+          }
+        }
+        writeSaved(list);
+        store = getStore();
+        return JSON.stringify(buildSyncResult(store, activeToken, activeUser, list, claimList));
+      """;
+      final CallAsyncJavaScriptResult? res =
+          await _webController!.callAsyncJavaScript(functionBody: jsBody);
+      if (mounted && res != null && res.error == null && res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          return _applySyncPayload(decoded);
+        }
+      }
+    } catch (_) {}
+    return _AccountSyncResult(active: _account, saved: _savedAccounts);
+  }
+
+  Future<Map<String, dynamic>> _switchSavedAccount(String targetKey) async {
+    if (_isRunning) {
+      return {
+        'ok': false,
+        'message': 'Hãy dừng tiến trình tạo ảnh trước khi chuyển tài khoản.',
+      };
+    }
+    if (_webController == null) {
+      return {'ok': false, 'message': 'WebView chưa sẵn sàng'};
+    }
+    try {
+      final currentUrl = await _webController!.getUrl();
+      if (currentUrl == null || !currentUrl.host.contains('aifaceswap.io')) {
+        await _loadFreshPage();
+      }
+      const String jsBody = _accountJsHelpers +
+          r"""
+        for (let k = 0; k < 20; k++) {
+          if (getStore() && window.CommonHistory) break;
+          await sleep(250);
+        }
+        const store = getStore();
+        let list = loadSaved();
+        const idx = list.findIndex((a) => a.key === targetKey);
+        if (idx < 0 || !list[idx].token) {
+          return JSON.stringify({
+            ok: false,
+            message: 'Không tìm thấy phiên tài khoản đã lưu.'
+          });
+        }
+        const acc = list[idx];
+        const r = await fetchVerifyToken(acc.token);
+        if (r.status === 401) {
+          acc.expired = true;
+          acc.updatedAt = Date.now();
+          writeSaved(list);
+          return JSON.stringify({
+            ok: false,
+            expired: true,
+            message: 'Phiên tài khoản đã hết hạn, vui lòng đăng nhập lại.'
+          });
+        }
+        if (r.status === 0) {
+          return JSON.stringify({
+            ok: false,
+            message: 'Không thể kết nối máy chủ để xác thực tài khoản.'
+          });
+        }
+        if (!r.ok || !r.json || r.json.code != 200 || !r.json.data) {
+          return JSON.stringify({
+            ok: false,
+            message: (r.json && r.json.message)
+              ? String(r.json.message)
+              : 'Không thể chuyển tài khoản lúc này.'
+          });
+        }
+        const d = r.json.data;
+        if (!d.api_token) d.api_token = acc.token;
+        if (store && typeof store.onSignIn === 'function') {
+          store.onSignIn(r.json, 'verify_token');
+        } else if (window.CommonHistory) {
+          window.CommonHistory.setItem('id_token', d.api_token);
+          window.CommonHistory.setItem('user', d);
+        }
+        const claimList = getClaimList(store);
+        list = upsertSaved(list, d, d.api_token, claimList, false);
+        writeSaved(list);
+        const label = String(d.name || d.email || 'tài khoản');
+        return JSON.stringify({
+          ok: true,
+          message: 'Đã chuyển sang tài khoản ' + label,
+          sync: buildSyncResult(getStore(), d.api_token, d, list, claimList)
+        });
+      """;
+      final CallAsyncJavaScriptResult? res =
+          await _webController!.callAsyncJavaScript(
+        functionBody: jsBody,
+        arguments: {'targetKey': targetKey},
+      );
+      if (res != null && res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          if (decoded['ok'] == true && decoded['sync'] is Map) {
+            _applySyncPayload(Map<String, dynamic>.from(decoded['sync'] as Map));
+            if (mounted) {
+              setState(() {
+                _hitNeedLogin = false;
+                _statusLog =
+                    'Đang dùng tài khoản ${_account.displayName} (${_account.totalCredits} credits)';
+              });
+            }
+          } else {
+            await _refreshAccountState(verifyWithServer: false);
+          }
+          return decoded;
+        }
+      }
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi chuyển tài khoản: $e'};
+    }
+    return {'ok': false, 'message': 'Không thể chuyển tài khoản lúc này'};
+  }
+
+  Future<_AccountSyncResult> _removeSavedAccount(String targetKey) async {
+    if (_webController == null ||
+        (_isRunning && targetKey == _account.key)) {
+      return _AccountSyncResult(active: _account, saved: _savedAccounts);
+    }
+    try {
+      const String jsBody = _accountJsHelpers +
+          r"""
+        const store = getStore();
+        let token = (store && store.id_token) ||
+          (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
+          '';
+        let user = (store && store.user && Object.keys(store.user).length > 0)
+          ? store.user
+          : ((window.CommonHistory && window.CommonHistory.getItem('user')) || {});
+        const activeKey = token ? accountKey(user, token) : '';
+        const list = loadSaved().filter((a) => a.key !== targetKey);
+        writeSaved(list);
+        if (activeKey && targetKey === activeKey) {
+          if (store && typeof store.onSignOut === 'function') {
+            store.onSignOut();
+          }
+          if (window.CommonHistory) {
+            window.CommonHistory.removeItem('id_token');
+            window.CommonHistory.removeItem('user');
+          }
+          token = '';
+          user = {};
+        }
+        return JSON.stringify(
+          buildSyncResult(getStore(), token, user, list, getClaimList(getStore()))
+        );
+      """;
+      final CallAsyncJavaScriptResult? res =
+          await _webController!.callAsyncJavaScript(
+        functionBody: jsBody,
+        arguments: {'targetKey': targetKey},
+      );
+      if (mounted && res != null && res.error == null && res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          return _applySyncPayload(decoded);
+        }
+      }
+    } catch (_) {}
+    return _AccountSyncResult(active: _account, saved: _savedAccounts);
+  }
+
+  Future<void> _startAddGoogleAccount() async {
+    if (_isRunning) return;
+    await _refreshAccountState(verifyWithServer: false);
+    if (_webController != null) {
+      try {
+        await _webController!.evaluateJavascript(source: """
+          (function() {
+            try {
+              if (window.useUserStore && window.pinia) {
+                const store = window.useUserStore(window.pinia);
+                if (store && typeof store.onSignOut === 'function') {
+                  store.onSignOut();
+                }
+              }
+              if (window.CommonHistory) {
+                window.CommonHistory.removeItem('id_token');
+                window.CommonHistory.removeItem('user');
+              }
+            } catch (_) {}
+          })();
+        """);
+      } catch (_) {}
+    }
+    await _refreshAccountState(verifyWithServer: false);
+    await _openWebLoginFlow(openModal: true);
+  }
+
+  Future<void> _runStartupSyncAndAutoCheckIn() async {
+    if (_webController == null || _isRunning || _isSyncingStartup) return;
+    _isSyncingStartup = true;
+    try {
+      if (!_prefsLoaded) {
+        await _loadAccountPrefs();
+        _prefsLoaded = true;
+      }
+      final String todayUtc =
+          DateTime.now().toUtc().toIso8601String().substring(0, 10);
+      await _refreshAccountState(verifyWithServer: true);
+      if (!mounted || _isRunning) return;
+
+      if (_autoDailyCheckIn &&
+          _account.loggedIn &&
+          !_account.claimedPoints &&
+          _account.canClaimPoints > 0 &&
+          _lastAutoCheckInUtcDate != todayUtc) {
+        _lastAutoCheckInUtcDate = todayUtc;
+        final res = await _claimDailyCredits();
+        if (!mounted) return;
+        if (res['ok'] == true) {
+          setState(() {
+            if (!_isRunning) {
+              _statusLog =
+                  'Đã tự động điểm danh hôm nay — ${_account.displayName} (${_account.totalCredits} credits)';
+            }
+          });
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Điểm danh hằng ngày: Đã tự động nhận credits cho ${_account.displayName} (tổng ${_account.totalCredits} credits)!',
+                ),
+                backgroundColor: Colors.green.shade700,
+                duration: const Duration(seconds: 3),
+              ),
+            );
+        }
+      }
+    } finally {
+      _isSyncingStartup = false;
+    }
   }
 
   Future<Map<String, dynamic>> _loginWithEmail(
@@ -788,16 +1391,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         """);
       } catch (_) {}
     }
-    await _refreshAccountState();
+    await _refreshAccountState(verifyWithServer: false);
     if (!mounted) return;
-    setState(() {
-      _account = const AccountInfo();
-    });
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         const SnackBar(
-          content: Text('Đã đăng xuất tài khoản'),
+          content: Text('Đã đăng xuất tài khoản hiện tại'),
           duration: Duration(seconds: 2),
         ),
       );
@@ -813,10 +1413,17 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       ),
       builder: (_) => _AccountBottomSheet(
         initialAccount: _account,
+        initialSavedAccounts: _savedAccounts,
         autoUseCredits: _autoUseCredits,
+        autoDailyCheckIn: _autoDailyCheckIn,
+        isBatchRunning: _isRunning,
         onRefreshAccount: _refreshAccountState,
+        onCheckAllCredits: _checkAllSavedAccountsCredits,
+        onSwitchAccount: _switchSavedAccount,
+        onRemoveAccount: _removeSavedAccount,
         onEmailLogin: _loginWithEmail,
         onGoogleLogin: () => _openWebLoginFlow(openModal: true),
+        onAddGoogleAccount: _startAddGoogleAccount,
         onClaimCredits: _claimDailyCredits,
         onLogout: _logoutAccount,
         onOpenWeb: () {
@@ -827,6 +1434,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         },
         onToggleAutoCredits: (val) {
           setState(() => _autoUseCredits = val);
+          unawaited(_saveAccountPrefs());
+        },
+        onToggleAutoDailyCheckIn: (val) {
+          setState(() => _autoDailyCheckIn = val);
+          unawaited(_saveAccountPrefs());
         },
       ),
     );
@@ -1906,11 +2518,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       !_pageLoadCompleter!.isCompleted) {
                     _pageLoadCompleter!.complete();
                   }
-                  Future.delayed(const Duration(milliseconds: 700), () {
-                    if (mounted) {
-                      _refreshAccountState();
-                    }
-                  });
+                  if (url != null &&
+                      url.host.contains('aifaceswap.io') &&
+                      !_isRunning) {
+                    Future.delayed(const Duration(milliseconds: 800), () {
+                      if (mounted && !_isRunning) {
+                        unawaited(_runStartupSyncAndAutoCheckIn());
+                      }
+                    });
+                  }
                 },
                 onReceivedError: (controller, request, error) {
                   if (request.isForMainFrame == true &&
@@ -2345,26 +2961,43 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
 class _AccountBottomSheet extends StatefulWidget {
   final AccountInfo initialAccount;
+  final List<SavedAccountInfo> initialSavedAccounts;
   final bool autoUseCredits;
-  final Future<AccountInfo> Function({bool verifyWithServer}) onRefreshAccount;
+  final bool autoDailyCheckIn;
+  final bool isBatchRunning;
+  final Future<_AccountSyncResult> Function({bool verifyWithServer})
+      onRefreshAccount;
+  final Future<_AccountSyncResult> Function() onCheckAllCredits;
+  final Future<Map<String, dynamic>> Function(String key) onSwitchAccount;
+  final Future<_AccountSyncResult> Function(String key) onRemoveAccount;
   final Future<Map<String, dynamic>> Function(String email, String password)
       onEmailLogin;
   final VoidCallback onGoogleLogin;
+  final VoidCallback onAddGoogleAccount;
   final Future<Map<String, dynamic>> Function() onClaimCredits;
   final Future<void> Function() onLogout;
   final VoidCallback onOpenWeb;
   final ValueChanged<bool> onToggleAutoCredits;
+  final ValueChanged<bool> onToggleAutoDailyCheckIn;
 
   const _AccountBottomSheet({
     required this.initialAccount,
+    required this.initialSavedAccounts,
     required this.autoUseCredits,
+    required this.autoDailyCheckIn,
+    required this.isBatchRunning,
     required this.onRefreshAccount,
+    required this.onCheckAllCredits,
+    required this.onSwitchAccount,
+    required this.onRemoveAccount,
     required this.onEmailLogin,
     required this.onGoogleLogin,
+    required this.onAddGoogleAccount,
     required this.onClaimCredits,
     required this.onLogout,
     required this.onOpenWeb,
     required this.onToggleAutoCredits,
+    required this.onToggleAutoDailyCheckIn,
   });
 
   @override
@@ -2379,15 +3012,22 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
   bool _submitting = false;
   bool _claiming = false;
   bool _refreshing = false;
+  bool _checkingAll = false;
+  bool _showAddAccountForm = false;
+  String? _switchingKey;
   late AccountInfo _account;
+  late List<SavedAccountInfo> _savedAccounts;
   late bool _autoUseCredits;
+  late bool _autoDailyCheckIn;
   String? _errorText;
 
   @override
   void initState() {
     super.initState();
     _account = widget.initialAccount;
+    _savedAccounts = List<SavedAccountInfo>.from(widget.initialSavedAccounts);
     _autoUseCredits = widget.autoUseCredits;
+    _autoDailyCheckIn = widget.autoDailyCheckIn;
     _refresh(verifyWithServer: true);
   }
 
@@ -2402,16 +3042,79 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
     if (_refreshing) return;
     setState(() => _refreshing = true);
     try {
-      final next =
+      final sync =
           await widget.onRefreshAccount(verifyWithServer: verifyWithServer);
       if (mounted) {
-        setState(() => _account = next);
+        setState(() {
+          _account = sync.active;
+          _savedAccounts = sync.saved;
+        });
       }
     } finally {
       if (mounted) {
         setState(() => _refreshing = false);
       }
     }
+  }
+
+  Future<void> _handleCheckAll() async {
+    if (_checkingAll) return;
+    setState(() {
+      _checkingAll = true;
+      _errorText = null;
+    });
+    final sync = await widget.onCheckAllCredits();
+    if (!mounted) return;
+    setState(() {
+      _checkingAll = false;
+      _account = sync.active;
+      _savedAccounts = sync.saved;
+    });
+  }
+
+  Future<void> _handleSwitchAccount(String key) async {
+    if (_switchingKey != null || widget.isBatchRunning) return;
+    setState(() {
+      _switchingKey = key;
+      _errorText = null;
+    });
+    final messenger = ScaffoldMessenger.of(context);
+    final res = await widget.onSwitchAccount(key);
+    if (!mounted) return;
+    final sync = await widget.onRefreshAccount(verifyWithServer: false);
+    if (!mounted) return;
+    setState(() {
+      _switchingKey = null;
+      _account = sync.active;
+      _savedAccounts = sync.saved;
+      _showAddAccountForm = false;
+    });
+    if (res['ok'] == true) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content:
+                Text((res['message'] ?? 'Đã chuyển tài khoản!').toString()),
+            backgroundColor: Colors.green.shade700,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    } else {
+      setState(() {
+        _errorText =
+            (res['message'] ?? 'Không thể chuyển tài khoản').toString();
+      });
+    }
+  }
+
+  Future<void> _handleRemoveAccount(String key) async {
+    final sync = await widget.onRemoveAccount(key);
+    if (!mounted) return;
+    setState(() {
+      _account = sync.active;
+      _savedAccounts = sync.saved;
+    });
   }
 
   Future<void> _handleEmailLogin() async {
@@ -2461,11 +3164,12 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
     });
     final res = await widget.onClaimCredits();
     if (!mounted) return;
-    final next = await widget.onRefreshAccount(verifyWithServer: true);
+    final sync = await widget.onRefreshAccount(verifyWithServer: true);
     if (!mounted) return;
     setState(() {
       _claiming = false;
-      _account = next;
+      _account = sync.active;
+      _savedAccounts = sync.saved;
       if (res['ok'] != true) {
         _errorText =
             (res['message'] ?? 'Không thể nhận điểm lúc này').toString();
@@ -2522,6 +3226,403 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
     );
   }
 
+  Widget _buildSavedAccountsSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Expanded(
+              child: Text(
+                'Tài khoản đã lưu (${_savedAccounts.length})',
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _checkingAll ? null : _handleCheckAll,
+              icon: _checkingAll
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.sync, size: 16),
+              label: const Text('Kiểm tra credits'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ..._savedAccounts.map((acc) {
+          final String dailyLabel;
+          final Color dailyColor;
+          if (acc.expired) {
+            dailyLabel = 'Cần đăng nhập lại';
+            dailyColor = Colors.redAccent;
+          } else if (acc.claimedPoints) {
+            dailyLabel = 'Đã điểm danh hôm nay';
+            dailyColor = Colors.greenAccent;
+          } else if (acc.canClaimPoints > 0) {
+            dailyLabel = 'Chưa điểm danh (+${acc.canClaimPoints})';
+            dailyColor = Colors.amberAccent;
+          } else {
+            dailyLabel = 'Đã đầy hạn mức miễn phí';
+            dailyColor = Colors.white54;
+          }
+
+          return Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF1F242E),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: acc.isActive
+                    ? const Color(0x9969F0AE)
+                    : acc.expired
+                        ? const Color(0x99FF5252)
+                        : Colors.white12,
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 16,
+                      backgroundColor: acc.isActive
+                          ? const Color(0xFF6C5CE7)
+                          : const Color(0xFF2D3342),
+                      child: Text(
+                        acc.displayName.substring(0, 1).toUpperCase(),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  acc.displayName,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: acc.isActive
+                                      ? const Color(0x2B2ECC71)
+                                      : acc.expired
+                                          ? const Color(0x2BFF5252)
+                                          : const Color(0x26A29BFE),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  acc.isActive
+                                      ? 'Đang dùng'
+                                      : acc.expired
+                                          ? 'Hết hạn'
+                                          : acc.planName.toUpperCase(),
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold,
+                                    color: acc.isActive
+                                        ? Colors.greenAccent
+                                        : acc.expired
+                                            ? Colors.redAccent
+                                            : const Color(0xFFA29BFE),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          if (acc.email.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              acc.email,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white54,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      tooltip: 'Xóa khỏi danh sách',
+                      onPressed: (widget.isBatchRunning && acc.isActive)
+                          ? null
+                          : () => _handleRemoveAccount(acc.key),
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        size: 18,
+                        color: Colors.white54,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Tổng: ${acc.totalCredits} · Trả phí: ${acc.points} · Miễn phí: ${acc.freePoints}',
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            dailyLabel,
+                            style: TextStyle(color: dailyColor, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (!acc.isActive && !acc.expired)
+                      SizedBox(
+                        height: 32,
+                        child: OutlinedButton(
+                          onPressed: (widget.isBatchRunning ||
+                                  _switchingKey != null)
+                              ? null
+                              : () => _handleSwitchAccount(acc.key),
+                          style: OutlinedButton.styleFrom(
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                          ),
+                          child: _switchingKey == acc.key
+                              ? const SizedBox(
+                                  width: 14,
+                                  height: 14,
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Text(
+                                  'Chuyển',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        }),
+        if (_account.loggedIn) ...[
+          const SizedBox(height: 4),
+          SizedBox(
+            height: 42,
+            child: OutlinedButton.icon(
+              onPressed: widget.isBatchRunning
+                  ? null
+                  : () {
+                      setState(() {
+                        _showAddAccountForm = true;
+                        _errorText = null;
+                      });
+                    },
+              icon: const Icon(Icons.person_add_alt_1, size: 18),
+              label: const Text('Thêm tài khoản khác'),
+              style: OutlinedButton.styleFrom(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _buildLoginSection({required bool isAdding}) {
+    return [
+      if (isAdding)
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Expanded(
+              child: Text(
+                'Thêm tài khoản mới',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+            ),
+            TextButton(
+              onPressed: _submitting
+                  ? null
+                  : () {
+                      setState(() {
+                        _showAddAccountForm = false;
+                        _errorText = null;
+                      });
+                    },
+              child: const Text('Quay lại'),
+            ),
+          ],
+        )
+      else
+        const Text(
+          'Đăng nhập tài khoản',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+      const SizedBox(height: 6),
+      const Text(
+        'Đăng nhập tài khoản aifaceswap.io để nhận điểm miễn phí hằng ngày và dùng credits của bạn.',
+        style: TextStyle(color: Colors.white60, fontSize: 13),
+      ),
+      const SizedBox(height: 16),
+      SizedBox(
+        height: 48,
+        child: ElevatedButton.icon(
+          onPressed: _submitting
+              ? null
+              : () {
+                  Navigator.of(context).pop();
+                  if (isAdding) {
+                    widget.onAddGoogleAccount();
+                  } else {
+                    widget.onGoogleLogin();
+                  }
+                },
+          icon: const Icon(Icons.g_mobiledata, size: 28, color: Colors.black87),
+          label: const Text(
+            'Đăng nhập bằng Google',
+            style: TextStyle(
+              color: Colors.black87,
+              fontWeight: FontWeight.bold,
+              fontSize: 15,
+            ),
+          ),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.white,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+        ),
+      ),
+      const SizedBox(height: 16),
+      const Row(
+        children: [
+          Expanded(child: Divider(color: Colors.white12)),
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: 10),
+            child: Text(
+              'Hoặc đăng nhập bằng Email',
+              style: TextStyle(color: Colors.white54, fontSize: 12),
+            ),
+          ),
+          Expanded(child: Divider(color: Colors.white12)),
+        ],
+      ),
+      const SizedBox(height: 14),
+      TextField(
+        controller: _emailCtrl,
+        enabled: !_submitting,
+        keyboardType: TextInputType.emailAddress,
+        textInputAction: TextInputAction.next,
+        decoration: InputDecoration(
+          labelText: 'Email',
+          prefixIcon: const Icon(Icons.email_outlined),
+          filled: true,
+          fillColor: const Color(0xFF1F242E),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+      ),
+      const SizedBox(height: 12),
+      TextField(
+        controller: _passwordCtrl,
+        enabled: !_submitting,
+        obscureText: _obscurePassword,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (_) => _handleEmailLogin(),
+        decoration: InputDecoration(
+          labelText: 'Mật khẩu',
+          prefixIcon: const Icon(Icons.lock_outline),
+          suffixIcon: IconButton(
+            icon: Icon(
+                _obscurePassword ? Icons.visibility_off : Icons.visibility),
+            onPressed: () =>
+                setState(() => _obscurePassword = !_obscurePassword),
+          ),
+          filled: true,
+          fillColor: const Color(0xFF1F242E),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+      ),
+      if (_errorText != null) ...[
+        const SizedBox(height: 10),
+        Text(
+          _errorText!,
+          style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+        ),
+      ],
+      const SizedBox(height: 14),
+      SizedBox(
+        height: 48,
+        child: ElevatedButton(
+          onPressed: _submitting ? null : _handleEmailLogin,
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF6C5CE7),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+            ),
+          ),
+          child: _submitting
+              ? const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2.5,
+                    color: Colors.white,
+                  ),
+                )
+              : const Text(
+                  'Đăng nhập bằng Email',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                  ),
+                ),
+        ),
+      ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
@@ -2547,136 +3648,16 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
                 ),
               ),
               const SizedBox(height: 14),
-              if (!_account.loggedIn) ...[
-                const Text(
-                  'Đăng nhập tài khoản',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  'Đăng nhập tài khoản aifaceswap.io để nhận điểm miễn phí hằng ngày và dùng credits của bạn.',
-                  style: TextStyle(color: Colors.white60, fontSize: 13),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  height: 48,
-                  child: ElevatedButton.icon(
-                    onPressed: _submitting
-                        ? null
-                        : () {
-                            Navigator.of(context).pop();
-                            widget.onGoogleLogin();
-                          },
-                    icon: const Icon(Icons.g_mobiledata,
-                        size: 28, color: Colors.black87),
-                    label: const Text(
-                      'Đăng nhập bằng Google',
-                      style: TextStyle(
-                        color: Colors.black87,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 15,
-                      ),
-                    ),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.white,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                const Row(
-                  children: [
-                    Expanded(child: Divider(color: Colors.white12)),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10),
-                      child: Text(
-                        'Hoặc đăng nhập bằng Email',
-                        style: TextStyle(color: Colors.white54, fontSize: 12),
-                      ),
-                    ),
-                    Expanded(child: Divider(color: Colors.white12)),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: _emailCtrl,
-                  enabled: !_submitting,
-                  keyboardType: TextInputType.emailAddress,
-                  textInputAction: TextInputAction.next,
-                  decoration: InputDecoration(
-                    labelText: 'Email',
-                    prefixIcon: const Icon(Icons.email_outlined),
-                    filled: true,
-                    fillColor: const Color(0xFF1F242E),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _passwordCtrl,
-                  enabled: !_submitting,
-                  obscureText: _obscurePassword,
-                  textInputAction: TextInputAction.done,
-                  onSubmitted: (_) => _handleEmailLogin(),
-                  decoration: InputDecoration(
-                    labelText: 'Mật khẩu',
-                    prefixIcon: const Icon(Icons.lock_outline),
-                    suffixIcon: IconButton(
-                      icon: Icon(_obscurePassword
-                          ? Icons.visibility_off
-                          : Icons.visibility),
-                      onPressed: () =>
-                          setState(() => _obscurePassword = !_obscurePassword),
-                    ),
-                    filled: true,
-                    fillColor: const Color(0xFF1F242E),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                  ),
-                ),
-                if (_errorText != null) ...[
+              if (_showAddAccountForm)
+                ..._buildLoginSection(isAdding: true)
+              else if (!_account.loggedIn) ...[
+                ..._buildLoginSection(isAdding: false),
+                if (_savedAccounts.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  const Divider(color: Colors.white12),
                   const SizedBox(height: 10),
-                  Text(
-                    _errorText!,
-                    style:
-                        const TextStyle(color: Colors.redAccent, fontSize: 13),
-                  ),
+                  _buildSavedAccountsSection(),
                 ],
-                const SizedBox(height: 14),
-                SizedBox(
-                  height: 48,
-                  child: ElevatedButton(
-                    onPressed: _submitting ? null : _handleEmailLogin,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF6C5CE7),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    child: _submitting
-                        ? const SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.5,
-                              color: Colors.white,
-                            ),
-                          )
-                        : const Text(
-                            'Đăng nhập bằng Email',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 15,
-                            ),
-                          ),
-                  ),
-                ),
               ] else ...[
                 Container(
                   padding: const EdgeInsets.all(14),
@@ -2831,6 +3812,19 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
                     widget.onToggleAutoCredits(val);
                   },
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Tự động điểm danh nhận credits hằng ngày khi mở app',
+                    style: TextStyle(fontSize: 14),
+                  ),
+                  activeColor: const Color(0xFF6C5CE7),
+                  value: _autoDailyCheckIn,
+                  onChanged: (val) {
+                    setState(() => _autoDailyCheckIn = val);
+                    widget.onToggleAutoDailyCheckIn(val);
+                  },
+                ),
                 if (_errorText != null) ...[
                   const SizedBox(height: 6),
                   Text(
@@ -2902,6 +3896,12 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
                     ),
                   ],
                 ),
+                if (_savedAccounts.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  const Divider(color: Colors.white12),
+                  const SizedBox(height: 8),
+                  _buildSavedAccountsSection(),
+                ],
               ],
             ],
           ),
