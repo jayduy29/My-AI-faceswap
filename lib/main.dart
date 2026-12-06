@@ -56,6 +56,56 @@ class GalleryEntry {
   const GalleryEntry({required this.uri, required this.name});
 }
 
+class AccountInfo {
+  final bool loggedIn;
+  final String name;
+  final String email;
+  final String planName;
+  final int points;
+  final int freePoints;
+  final bool claimedPoints;
+  final int claimedDays;
+  final int canClaimPoints;
+
+  const AccountInfo({
+    this.loggedIn = false,
+    this.name = '',
+    this.email = '',
+    this.planName = 'free',
+    this.points = 0,
+    this.freePoints = 0,
+    this.claimedPoints = false,
+    this.claimedDays = 0,
+    this.canClaimPoints = 0,
+  });
+
+  int get totalCredits => points + freePoints;
+  String get displayName =>
+      name.isNotEmpty ? name : (email.isNotEmpty ? email : 'Tài khoản');
+
+  factory AccountInfo.fromMap(Map<String, dynamic> map) {
+    int parseInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      if (v is String) return int.tryParse(v) ?? 0;
+      return 0;
+    }
+
+    final rawPlan = (map['planName'] ?? 'free').toString();
+    return AccountInfo(
+      loggedIn: map['loggedIn'] == true,
+      name: (map['name'] ?? '').toString(),
+      email: (map['email'] ?? '').toString(),
+      planName: rawPlan.isEmpty ? 'free' : rawPlan,
+      points: parseInt(map['points']),
+      freePoints: parseInt(map['freePoints']),
+      claimedPoints: map['claimedPoints'] == true,
+      claimedDays: parseInt(map['claimedDays']),
+      canClaimPoints: parseInt(map['canClaimPoints']),
+    );
+  }
+}
+
 class WebAutoSwapScreen extends StatefulWidget {
   const WebAutoSwapScreen({super.key});
 
@@ -68,7 +118,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   static const String _targetUrl = 'https://aifaceswap.io/';
   static const String _albumName = 'AIFaceSwap_Auto';
   static const String _mobileUserAgent =
-      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
   static const MethodChannel _galleryChannel =
       MethodChannel('com.jayduy.faceswap/gallery');
 
@@ -88,6 +138,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   int _completedCount = 0;
   String _statusLog = 'Sẵn sàng';
 
+  AccountInfo _account = const AccountInfo();
+  bool _isRefreshingAccount = false;
+  bool _isLoginWebMode = false;
+  bool _hitNeedLogin = false;
+  bool _autoUseCredits = true;
+  Timer? _loginWatchTimer;
+
   @override
   void initState() {
     super.initState();
@@ -97,6 +154,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
   @override
   void dispose() {
+    _loginWatchTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -367,6 +425,413 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     await Future.delayed(const Duration(milliseconds: 1200));
   }
 
+  Future<AccountInfo> _refreshAccountState({bool verifyWithServer = false}) async {
+    if (_webController == null || _isRefreshingAccount) return _account;
+    _isRefreshingAccount = true;
+    try {
+      const String jsBody = r"""
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        if (document.readyState !== 'complete') {
+          for (let k = 0; k < 6; k++) {
+            if (document.readyState === 'complete') break;
+            await sleep(250);
+          }
+        }
+        let store = (window.useUserStore && window.pinia)
+          ? window.useUserStore(window.pinia)
+          : null;
+        let token = (store && store.id_token) ||
+          (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
+          '';
+        if (verifyWithServer && token && window.MYGLOBAL && window.MYGLOBAL.verify_axios) {
+          try {
+            const res = await Promise.race([
+              window.MYGLOBAL.verify_axios({
+                method: 'post',
+                url: '/api/verify_token'
+              }),
+              new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 6000))
+            ]);
+            if (res && res.code == 200 && store && typeof store.onSignIn === 'function') {
+              store.onSignIn(res, 'verify_token');
+            }
+          } catch (_) {}
+          store = (window.useUserStore && window.pinia)
+            ? window.useUserStore(window.pinia)
+            : store;
+          token = (store && store.id_token) ||
+            (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
+            '';
+        }
+        const user = (store && store.user && Object.keys(store.user).length > 0)
+          ? store.user
+          : ((window.CommonHistory && window.CommonHistory.getItem('user')) || {});
+        const points = Number(store ? (store.points ?? user.points ?? 0) : (user.points ?? 0)) || 0;
+        const freePoints = Number(store ? (store.free_points ?? user.free_points ?? 0) : (user.free_points ?? 0)) || 0;
+        const canClaimPoints = Number(store ? (store.canClaimPoints ?? 0) : 0) || 0;
+        return JSON.stringify({
+          loggedIn: Boolean(token),
+          name: String(user.name || ''),
+          email: String(user.email || ''),
+          planName: String(user.plan_name || 'free'),
+          points: points,
+          freePoints: freePoints,
+          claimedPoints: Boolean(user.claimed_points),
+          claimedDays: Number(user.claimed_days || 0) || 0,
+          canClaimPoints: canClaimPoints
+        });
+      """;
+      final CallAsyncJavaScriptResult? res =
+          await _webController!.callAsyncJavaScript(
+        functionBody: jsBody,
+        arguments: {'verifyWithServer': verifyWithServer},
+      );
+      if (!mounted || res == null || res.error != null) return _account;
+      if (res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          final next = AccountInfo.fromMap(decoded);
+          setState(() {
+            _account = next;
+            if (next.loggedIn) {
+              _hitNeedLogin = false;
+            }
+          });
+          return next;
+        }
+      }
+    } catch (_) {
+    } finally {
+      _isRefreshingAccount = false;
+    }
+    return _account;
+  }
+
+  Future<Map<String, dynamic>> _loginWithEmail(
+      String email, String password) async {
+    if (_webController == null) {
+      return {'ok': false, 'message': 'WebView chưa sẵn sàng'};
+    }
+    try {
+      final currentUrl = await _webController!.getUrl();
+      if (currentUrl == null || !currentUrl.host.contains('aifaceswap.io')) {
+        await _loadFreshPage();
+      } else {
+        final hasBridge = await _webController!.evaluateJavascript(
+          source: 'Boolean(window.MYGLOBAL)',
+        );
+        if (hasBridge != true) {
+          await _loadFreshPage();
+        }
+      }
+
+      const String jsBody = r"""
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        for (let k = 0; k < 20; k++) {
+          if (window.MYGLOBAL && window.useUserStore && window.pinia) break;
+          await sleep(500);
+        }
+        if (!window.MYGLOBAL || !window.useUserStore || !window.pinia) {
+          return JSON.stringify({
+            ok: false,
+            message: 'Trang web chưa tải xong, vui lòng thử lại.'
+          });
+        }
+        try {
+          const res = await window.MYGLOBAL.verify_axios({
+            method: 'post',
+            url: '/api/login_by_email',
+            headers: { Accept: 'application/json' },
+            data: { email: email, password: password }
+          });
+          if (res && res.code == 200) {
+            const store = window.useUserStore(window.pinia);
+            if (store && typeof store.onSignIn === 'function') {
+              store.onSignIn(res, 'login_by_email');
+            }
+            return JSON.stringify({
+              ok: true,
+              message: 'Đăng nhập thành công!'
+            });
+          }
+          return JSON.stringify({
+            ok: false,
+            message: (res && res.message)
+              ? String(res.message)
+              : 'Email hoặc mật khẩu không đúng'
+          });
+        } catch (err) {
+          const msg = (err && err.response && err.response.data && err.response.data.message)
+            ? String(err.response.data.message)
+            : (err && err.message ? String(err.message) : 'Không thể kết nối máy chủ');
+          return JSON.stringify({ ok: false, message: msg });
+        }
+      """;
+      final CallAsyncJavaScriptResult? res =
+          await _webController!.callAsyncJavaScript(
+        functionBody: jsBody,
+        arguments: {
+          'email': email.trim(),
+          'password': password,
+        },
+      );
+      if (res == null) {
+        return {'ok': false, 'message': 'WebView không phản hồi'};
+      }
+      if (res.error != null) {
+        return {'ok': false, 'message': res.error!};
+      }
+      if (res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          if (decoded['ok'] == true) {
+            await _refreshAccountState();
+            if (mounted) {
+              setState(() {
+                _hitNeedLogin = false;
+                _statusLog =
+                    'Đã đăng nhập (${_account.displayName}) — sẵn sàng chạy tiếp!';
+              });
+            }
+          }
+          return decoded;
+        }
+      }
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi đăng nhập: $e'};
+    }
+    return {'ok': false, 'message': 'Không thể đăng nhập lúc này'};
+  }
+
+  Future<void> _triggerWebLoginModal() async {
+    if (_webController == null) return;
+    try {
+      await _webController!.callAsyncJavaScript(functionBody: r"""
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        for (let k = 0; k < 20; k++) {
+          if (window.useUserStore && window.pinia) break;
+          await sleep(250);
+        }
+        try {
+          if (window.Swal && typeof window.Swal.close === 'function') {
+            window.Swal.close();
+          } else {
+            const cancelBtn = document.querySelector('.swal2-container .swal2-cancel');
+            if (cancelBtn) cancelBtn.click();
+          }
+        } catch (_) {}
+        await sleep(150);
+        let opened = false;
+        try {
+          if (window.useUserStore && window.pinia) {
+            const store = window.useUserStore(window.pinia);
+            if (store && typeof store.verifyLogin === 'function') {
+              store.verifyLogin();
+              opened = true;
+            }
+          }
+        } catch (_) {}
+        if (!opened) {
+          const loginBtn = document.querySelector('#kt_header_user_menu_toggle .btn');
+          if (loginBtn) loginBtn.click();
+        }
+        return true;
+      """);
+    } catch (_) {}
+  }
+
+  Future<void> _openWebLoginFlow({bool openModal = true}) async {
+    _loginWatchTimer?.cancel();
+    _loginWatchTimer = null;
+    if (!mounted) return;
+    setState(() {
+      _isLoginWebMode = true;
+      _showWebDebug = true;
+    });
+
+    final currentUrl = await _webController?.getUrl();
+    if (currentUrl == null || !currentUrl.host.contains('aifaceswap.io')) {
+      await _loadFreshPage();
+    }
+    if (!mounted || !_isLoginWebMode) return;
+
+    if (openModal) {
+      await _triggerWebLoginModal();
+    }
+
+    _loginWatchTimer =
+        Timer.periodic(const Duration(milliseconds: 1500), (_) async {
+      if (!mounted || !_isLoginWebMode) {
+        _loginWatchTimer?.cancel();
+        _loginWatchTimer = null;
+        return;
+      }
+      await _refreshAccountState();
+      if (!mounted || !_isLoginWebMode) return;
+      if (_account.loggedIn) {
+        _loginWatchTimer?.cancel();
+        _loginWatchTimer = null;
+        setState(() {
+          _isLoginWebMode = false;
+          _showWebDebug = false;
+          _hitNeedLogin = false;
+          _statusLog =
+              'Đã đăng nhập: ${_account.displayName} (${_account.totalCredits} credits)';
+        });
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                'Đăng nhập thành công: ${_account.displayName} (${_account.totalCredits} credits)',
+              ),
+              backgroundColor: Colors.green.shade700,
+              duration: const Duration(seconds: 3),
+            ),
+          );
+      }
+    });
+  }
+
+  void _exitWebMode() {
+    _loginWatchTimer?.cancel();
+    _loginWatchTimer = null;
+    setState(() {
+      _showWebDebug = false;
+      _isLoginWebMode = false;
+    });
+    _refreshAccountState(verifyWithServer: true);
+  }
+
+  Future<Map<String, dynamic>> _claimDailyCredits() async {
+    if (_webController == null) {
+      return {'ok': false, 'message': 'WebView chưa sẵn sàng'};
+    }
+    try {
+      final CallAsyncJavaScriptResult? res =
+          await _webController!.callAsyncJavaScript(functionBody: r"""
+        if (!window.MYGLOBAL || !window.MYGLOBAL.verify_axios) {
+          return JSON.stringify({
+            ok: false,
+            message: 'Trang web chưa sẵn sàng, hãy thử lại.'
+          });
+        }
+        try {
+          const r = await window.MYGLOBAL.verify_axios({
+            url: '/api/profile/claim_points',
+            method: 'post'
+          });
+          if (r && r.code == 200) {
+            const store = (window.useUserStore && window.pinia)
+              ? window.useUserStore(window.pinia)
+              : null;
+            if (store && store.user) {
+              store.user.claimed_points = true;
+              store.user.claimed_days = Number(store.user.claimed_days || 0) + 1;
+              const add = Number(store.canClaimPoints || 0);
+              if (add > 0) {
+                store.user.free_points = Number(store.user.free_points || 0) + add;
+              }
+              if (window.CommonHistory) {
+                window.CommonHistory.setItem('user', store.user);
+              }
+            }
+            return JSON.stringify({
+              ok: true,
+              message: 'Đã nhận điểm thưởng miễn phí hôm nay!'
+            });
+          }
+          return JSON.stringify({
+            ok: false,
+            message: (r && r.message) ? String(r.message) : 'Không thể nhận điểm lúc này'
+          });
+        } catch (err) {
+          return JSON.stringify({
+            ok: false,
+            message: (err && err.message) ? String(err.message) : 'Không thể nhận điểm lúc này'
+          });
+        }
+      """);
+      if (res != null && res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          if (decoded['ok'] == true) {
+            await _refreshAccountState(verifyWithServer: true);
+          }
+          return decoded;
+        }
+      }
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi kết nối: $e'};
+    }
+    return {'ok': false, 'message': 'Không thể nhận điểm lúc này'};
+  }
+
+  Future<void> _logoutAccount() async {
+    if (_webController != null) {
+      try {
+        await _webController!.evaluateJavascript(source: """
+          (function() {
+            try {
+              if (window.useUserStore && window.pinia) {
+                const store = window.useUserStore(window.pinia);
+                if (store && typeof store.onSignOut === 'function') {
+                  store.onSignOut();
+                }
+              }
+              if (window.CommonHistory) {
+                window.CommonHistory.removeItem('id_token');
+                window.CommonHistory.removeItem('user');
+              }
+            } catch (_) {}
+          })();
+        """);
+      } catch (_) {}
+    }
+    await _refreshAccountState();
+    if (!mounted) return;
+    setState(() {
+      _account = const AccountInfo();
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text('Đã đăng xuất tài khoản'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+  }
+
+  void _showAccountSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF161920),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (_) => _AccountBottomSheet(
+        initialAccount: _account,
+        autoUseCredits: _autoUseCredits,
+        onRefreshAccount: _refreshAccountState,
+        onEmailLogin: _loginWithEmail,
+        onGoogleLogin: () => _openWebLoginFlow(openModal: true),
+        onClaimCredits: _claimDailyCredits,
+        onLogout: _logoutAccount,
+        onOpenWeb: () {
+          setState(() {
+            _isLoginWebMode = false;
+            _showWebDebug = true;
+          });
+        },
+        onToggleAutoCredits: (val) {
+          setState(() => _autoUseCredits = val);
+        },
+      ),
+    );
+  }
+
   Future<Map<String, dynamic>> _injectAndStartSwap({
     required String targetB64,
     required String targetName,
@@ -589,26 +1054,70 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     };
   }
 
-  Future<Map<String, dynamic>> _pollSwapStatus(String prevUrl) async {
+  Future<Map<String, dynamic>> _pollSwapStatus(
+    String prevUrl, {
+    required bool autoConfirmCredits,
+  }) async {
     final String safePrevUrl = jsonEncode(prevUrl);
+    final String safeAutoConfirm = autoConfirmCredits ? 'true' : 'false';
     final dynamic raw = await _webController!.evaluateJavascript(source: """
       (function() {
         const prevUrl = $safePrevUrl;
+        const autoConfirmCredits = $safeAutoConfirm;
         function isVisible(el) {
           if (!el) return false;
           const st = window.getComputedStyle(el);
           return st.display !== 'none' && st.visibility !== 'hidden';
         }
 
-        // 1. Kiểm tra popup SweetAlert2 (Hết lượt / Quá tải / Lỗi)
+        // 0. Kiểm tra modal nạp credits hoặc modal yêu cầu đăng nhập
+        const priceModal = document.getElementById('price-modal');
+        if (priceModal && priceModal.classList.contains('show') && isVisible(priceModal)) {
+          return JSON.stringify({
+            status: 'OUT_OF_CREDITS',
+            message: 'Tài khoản đã hết credits.'
+          });
+        }
+        const loginModal = document.getElementById('login-modal');
+        if (loginModal && loginModal.classList.contains('show') && isVisible(loginModal)) {
+          return JSON.stringify({
+            status: 'NEED_LOGIN',
+            message: 'Cần đăng nhập tài khoản để tiếp tục.'
+          });
+        }
+
+        // 1. Kiểm tra popup SweetAlert2 (Hết lượt / Dùng credits / Quá tải / Lỗi)
         const swalPopup = document.querySelector('.swal2-container .swal2-popup');
         if (isVisible(swalPopup)) {
           const title = (swalPopup.querySelector('.swal2-title')?.innerText || '').trim();
           const html = (swalPopup.querySelector('.swal2-html-container')?.innerText || '').trim();
           const combined = (title + (html ? ' - ' + html : '')).trim();
           const lower = combined.toLowerCase();
+          const isLoggedIn = Boolean(
+            (window.useUserStore && window.pinia && window.useUserStore(window.pinia).id_token) ||
+            (window.CommonHistory && window.CommonHistory.getItem('id_token'))
+          );
+          const confirmBtn = swalPopup.querySelector('.swal2-confirm');
+          const confirmText = (confirmBtn?.innerText || '').trim().toLowerCase();
+
+          if (isLoggedIn && (lower.includes('consume your credits') || confirmText.includes('continue use'))) {
+            if (autoConfirmCredits && confirmBtn) {
+              confirmBtn.click();
+              return JSON.stringify({
+                status: 'RUNNING',
+                progress: 'Đang dùng credits tài khoản để tiếp tục...'
+              });
+            }
+            return JSON.stringify({ status: 'CREDIT_CONFIRM', message: combined });
+          }
+          if (lower.includes('insufficient credit') || lower.includes('buy credit') || lower.includes('purchase credit')) {
+            return JSON.stringify({ status: 'OUT_OF_CREDITS', message: combined });
+          }
           if (lower.includes('daily limit') || lower.includes('free quota') || lower.includes('sign in') || lower.includes('login')) {
-            return JSON.stringify({ status: 'LIMIT', message: combined });
+            return JSON.stringify({
+              status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN',
+              message: combined
+            });
           }
           if (lower.includes('overloaded')) {
             return JSON.stringify({ status: 'OVERLOADED', message: combined });
@@ -714,6 +1223,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
     setState(() {
       _isRunning = true;
+      _hitNeedLogin = false;
       _statusLog = 'Đang chuẩn bị ảnh khuôn mặt gốc...';
     });
 
@@ -723,7 +1233,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
     bool needPageReload = true;
     bool needSourceUpload = true;
-    bool hitDailyLimit = false;
+    bool hitLimitOrAuth = false;
 
     for (int i = 0; i < _targets.length; i++) {
       if (!mounted || !_isRunning) break;
@@ -788,13 +1298,33 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           await Future.delayed(const Duration(seconds: 1));
           if (!mounted || !_isRunning) break;
 
-          final Map<String, dynamic> poll = await _pollSwapStatus(prevUrl);
+          final Map<String, dynamic> poll = await _pollSwapStatus(
+            prevUrl,
+            autoConfirmCredits: _autoUseCredits,
+          );
           final String status = (poll['status'] ?? 'RUNNING').toString();
 
-          if (status == 'LIMIT') {
+          if (status == 'NEED_LOGIN') {
             pollError =
-                'Hết lượt miễn phí hôm nay! Chạm biểu tượng Web ở góc trên để đăng nhập rồi chạy tiếp.';
-            hitDailyLimit = true;
+                'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
+            hitLimitOrAuth = true;
+            if (mounted) {
+              setState(() => _hitNeedLogin = true);
+            }
+            break;
+          } else if (status == 'OUT_OF_CREDITS') {
+            pollError =
+                'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
+            hitLimitOrAuth = true;
+            if (mounted) {
+              setState(() => _hitNeedLogin = false);
+            }
+            unawaited(_refreshAccountState(verifyWithServer: true));
+            break;
+          } else if (status == 'CREDIT_CONFIRM') {
+            pollError =
+                'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản để chạy tiếp bằng điểm của bạn.';
+            hitLimitOrAuth = true;
             break;
           } else if (status == 'OVERLOADED') {
             pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
@@ -825,7 +1355,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
         if (!mounted || !_isRunning) break;
 
-        if (hitDailyLimit) {
+        if (hitLimitOrAuth) {
           setState(() {
             _targets[i].status = ItemStatus.error;
             _targets[i].errorMessage = pollError;
@@ -856,6 +1386,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               _statusLog =
                   'Đã lưu ảnh ${i + 1}/${_targets.length} vào Pictures/AIFaceSwap_Auto!';
             });
+            unawaited(_refreshAccountState());
           } else {
             setState(() {
               _targets[i].status = ItemStatus.error;
@@ -888,7 +1419,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     if (mounted) {
       setState(() {
         _isRunning = false;
-        if (!hitDailyLimit) {
+        if (!hitLimitOrAuth) {
           _statusLog = 'Hoàn tất $_completedCount/${_targets.length} ảnh';
         }
       });
@@ -1269,19 +1800,87 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               child: Image.asset('assets/app_logo.png', fit: BoxFit.contain),
             ),
             const SizedBox(width: 10),
-            const Text('FaceSwap Auto 20',
-                style: TextStyle(fontWeight: FontWeight.bold)),
+            const Flexible(
+              child: Text(
+                'FaceSwap Auto 20',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
           ],
         ),
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+            child: InkWell(
+              onTap: _showAccountSheet,
+              borderRadius: BorderRadius.circular(20),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _account.loggedIn
+                      ? const Color(0x2A2ECC71)
+                      : const Color(0xFF1E222B),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: _account.loggedIn
+                        ? const Color(0x9969F0AE)
+                        : Colors.white24,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: _account.loggedIn
+                      ? [
+                          const Icon(Icons.account_circle,
+                              size: 16, color: Colors.greenAccent),
+                          const SizedBox(width: 5),
+                          const Icon(Icons.monetization_on,
+                              size: 14, color: Colors.amberAccent),
+                          const SizedBox(width: 3),
+                          Text(
+                            '${_account.totalCredits}',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ]
+                      : const [
+                          Icon(Icons.login, size: 15, color: Colors.white),
+                          SizedBox(width: 5),
+                          Text(
+                            'Đăng nhập',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ],
+                ),
+              ),
+            ),
+          ),
           IconButton(
             icon: Icon(_showWebDebug ? Icons.visibility_off : Icons.web),
             tooltip: _showWebDebug
                 ? 'Quay lại giao diện chính'
                 : 'Mở trang web (đăng nhập / xem tiến trình)',
-            onPressed: () => setState(() => _showWebDebug = !_showWebDebug),
+            onPressed: () {
+              if (_showWebDebug) {
+                _exitWebMode();
+              } else {
+                setState(() {
+                  _isLoginWebMode = false;
+                  _showWebDebug = true;
+                });
+              }
+            },
           ),
         ],
       ),
@@ -1297,6 +1896,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   javaScriptEnabled: true,
                   domStorageEnabled: true,
                   thirdPartyCookiesEnabled: true,
+                  supportMultipleWindows: true,
+                  javaScriptCanOpenWindowsAutomatically: true,
                   userAgent: _mobileUserAgent,
                 ),
                 onWebViewCreated: (controller) => _webController = controller,
@@ -1305,6 +1906,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       !_pageLoadCompleter!.isCompleted) {
                     _pageLoadCompleter!.complete();
                   }
+                  Future.delayed(const Duration(milliseconds: 700), () {
+                    if (mounted) {
+                      _refreshAccountState();
+                    }
+                  });
                 },
                 onReceivedError: (controller, request, error) {
                   if (request.isForMainFrame == true &&
@@ -1313,37 +1919,99 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     _pageLoadCompleter!.complete();
                   }
                 },
+                onCreateWindow: (controller, createWindowAction) async {
+                  if (!_showWebDebug || !mounted) {
+                    return false;
+                  }
+                  bool popped = false;
+                  showDialog<void>(
+                    context: context,
+                    barrierDismissible: false,
+                    builder: (dialogCtx) {
+                      void closePopup() {
+                        if (!popped) {
+                          popped = true;
+                          if (dialogCtx.mounted &&
+                              Navigator.of(dialogCtx).canPop()) {
+                            Navigator.of(dialogCtx).pop();
+                          }
+                        }
+                      }
+
+                      return Dialog(
+                        backgroundColor: const Color(0xFF1A1D24),
+                        insetPadding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 20),
+                        child: SizedBox(
+                          width: double.maxFinite,
+                          height: MediaQuery.of(context).size.height * 0.84,
+                          child: Column(
+                            children: [
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(16, 8, 8, 8),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    const Expanded(
+                                      child: Text(
+                                        'Đăng nhập Google / OAuth',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 15),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      icon: const Icon(Icons.close),
+                                      onPressed: closePopup,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const Divider(height: 1, color: Colors.white12),
+                              Expanded(
+                                child: InAppWebView(
+                                  windowId: createWindowAction.windowId,
+                                  initialSettings: InAppWebViewSettings(
+                                    javaScriptEnabled: true,
+                                    domStorageEnabled: true,
+                                    thirdPartyCookiesEnabled: true,
+                                    supportMultipleWindows: true,
+                                    javaScriptCanOpenWindowsAutomatically: true,
+                                    userAgent: _mobileUserAgent,
+                                  ),
+                                  onCloseWindow: (_) => closePopup(),
+                                ),
+                              ),
+                              Container(
+                                width: double.infinity,
+                                color: const Color(0xFF12151C),
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 8),
+                                child: const Text(
+                                  'Nếu Google báo lỗi 403 / trình duyệt không hỗ trợ, đóng cửa sổ này và dùng đăng nhập Email & Mật khẩu.',
+                                  style: TextStyle(
+                                      fontSize: 11, color: Colors.white60),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ).whenComplete(() async {
+                    await Future.delayed(const Duration(milliseconds: 500));
+                    if (mounted) {
+                      await _refreshAccountState(verifyWithServer: true);
+                    }
+                  });
+                  return true;
+                },
               ),
             ),
           ),
-          if (_showWebDebug)
-            Positioned(
-              left: 12,
-              right: 12,
-              bottom: 12,
-              child: Material(
-                color: Colors.black87,
-                borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  child: Row(
-                    children: [
-                      const Expanded(
-                        child: Text(
-                          'Chế độ WebView (có thể đăng nhập tài khoản tại đây)',
-                          style: TextStyle(fontSize: 12, color: Colors.white70),
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: () => setState(() => _showWebDebug = false),
-                        child: const Text('Quay lại'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
           if (!_showWebDebug && _currentTab == 0)
             Container(
               color: const Color(0xFF0F1115),
@@ -1508,6 +2176,30 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
+                  if (_hitNeedLogin && !_account.loggedIn && !_isRunning) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 44,
+                      child: OutlinedButton.icon(
+                        onPressed: _showAccountSheet,
+                        icon:
+                            const Icon(Icons.login, color: Colors.amberAccent),
+                        label: const Text(
+                          'Đăng nhập tài khoản để chạy tiếp',
+                          style: TextStyle(
+                            color: Colors.amberAccent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Colors.amberAccent),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   SizedBox(
                     height: 52,
@@ -1551,7 +2243,58 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         ],
       ),
       bottomNavigationBar: _showWebDebug
-          ? null
+          ? Container(
+              color: const Color(0xFF151820),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: _isLoginWebMode
+                      ? Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const Text(
+                              'Đăng nhập Google hoặc Email phía trên — app sẽ tự quay lại khi hoàn tất',
+                              style: TextStyle(
+                                  fontSize: 12, color: Colors.white70),
+                            ),
+                            const SizedBox(height: 6),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.end,
+                              children: [
+                                TextButton(
+                                  onPressed: _triggerWebLoginModal,
+                                  child: const Text('Mở hộp đăng nhập'),
+                                ),
+                                const SizedBox(width: 8),
+                                TextButton(
+                                  onPressed: _exitWebMode,
+                                  child: const Text('Quay lại'),
+                                ),
+                              ],
+                            ),
+                          ],
+                        )
+                      : Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                'Chế độ WebView (xem tiến trình / quản lý tài khoản)',
+                                style: TextStyle(
+                                    fontSize: 12, color: Colors.white70),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: _exitWebMode,
+                              child: const Text('Quay lại'),
+                            ),
+                          ],
+                        ),
+                ),
+              ),
+            )
           : BottomNavigationBar(
               currentIndex: _currentTab,
               onTap: (index) {
@@ -1597,5 +2340,573 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         return const Icon(Icons.error_outline,
             color: Colors.redAccent, size: 26);
     }
+  }
+}
+
+class _AccountBottomSheet extends StatefulWidget {
+  final AccountInfo initialAccount;
+  final bool autoUseCredits;
+  final Future<AccountInfo> Function({bool verifyWithServer}) onRefreshAccount;
+  final Future<Map<String, dynamic>> Function(String email, String password)
+      onEmailLogin;
+  final VoidCallback onGoogleLogin;
+  final Future<Map<String, dynamic>> Function() onClaimCredits;
+  final Future<void> Function() onLogout;
+  final VoidCallback onOpenWeb;
+  final ValueChanged<bool> onToggleAutoCredits;
+
+  const _AccountBottomSheet({
+    required this.initialAccount,
+    required this.autoUseCredits,
+    required this.onRefreshAccount,
+    required this.onEmailLogin,
+    required this.onGoogleLogin,
+    required this.onClaimCredits,
+    required this.onLogout,
+    required this.onOpenWeb,
+    required this.onToggleAutoCredits,
+  });
+
+  @override
+  State<_AccountBottomSheet> createState() => _AccountBottomSheetState();
+}
+
+class _AccountBottomSheetState extends State<_AccountBottomSheet> {
+  final TextEditingController _emailCtrl = TextEditingController();
+  final TextEditingController _passwordCtrl = TextEditingController();
+
+  bool _obscurePassword = true;
+  bool _submitting = false;
+  bool _claiming = false;
+  bool _refreshing = false;
+  late AccountInfo _account;
+  late bool _autoUseCredits;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _account = widget.initialAccount;
+    _autoUseCredits = widget.autoUseCredits;
+    _refresh(verifyWithServer: true);
+  }
+
+  @override
+  void dispose() {
+    _emailCtrl.dispose();
+    _passwordCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh({bool verifyWithServer = false}) async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      final next =
+          await widget.onRefreshAccount(verifyWithServer: verifyWithServer);
+      if (mounted) {
+        setState(() => _account = next);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _refreshing = false);
+      }
+    }
+  }
+
+  Future<void> _handleEmailLogin() async {
+    final email = _emailCtrl.text.trim();
+    final password = _passwordCtrl.text;
+    if (email.isEmpty || !email.contains('@')) {
+      setState(() => _errorText = 'Vui lòng nhập email hợp lệ');
+      return;
+    }
+    if (password.isEmpty) {
+      setState(() => _errorText = 'Vui lòng nhập mật khẩu');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+
+    final messenger = ScaffoldMessenger.of(context);
+    final res = await widget.onEmailLogin(email, password);
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      Navigator.of(context).pop();
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: const Text('Đăng nhập thành công!'),
+            backgroundColor: Colors.green.shade700,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    } else {
+      setState(() {
+        _submitting = false;
+        _errorText = (res['message'] ?? 'Đăng nhập thất bại').toString();
+      });
+    }
+  }
+
+  Future<void> _handleClaimCredits() async {
+    if (_claiming) return;
+    setState(() {
+      _claiming = true;
+      _errorText = null;
+    });
+    final res = await widget.onClaimCredits();
+    if (!mounted) return;
+    final next = await widget.onRefreshAccount(verifyWithServer: true);
+    if (!mounted) return;
+    setState(() {
+      _claiming = false;
+      _account = next;
+      if (res['ok'] != true) {
+        _errorText =
+            (res['message'] ?? 'Không thể nhận điểm lúc này').toString();
+      }
+    });
+    if (res['ok'] == true) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+                (res['message'] ?? 'Đã nhận điểm thưởng hôm nay!').toString()),
+            backgroundColor: Colors.green.shade700,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    }
+  }
+
+  Widget _buildCreditCard(String label, int value, Color accentColor) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1F242E),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              label,
+              style: const TextStyle(color: Colors.white60, fontSize: 12),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Icon(Icons.monetization_on, size: 18, color: accentColor),
+                const SizedBox(width: 6),
+                Text(
+                  '$value',
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (!_account.loggedIn) ...[
+                const Text(
+                  'Đăng nhập tài khoản',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Đăng nhập tài khoản aifaceswap.io để nhận điểm miễn phí hằng ngày và dùng credits của bạn.',
+                  style: TextStyle(color: Colors.white60, fontSize: 13),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  height: 48,
+                  child: ElevatedButton.icon(
+                    onPressed: _submitting
+                        ? null
+                        : () {
+                            Navigator.of(context).pop();
+                            widget.onGoogleLogin();
+                          },
+                    icon: const Icon(Icons.g_mobiledata,
+                        size: 28, color: Colors.black87),
+                    label: const Text(
+                      'Đăng nhập bằng Google',
+                      style: TextStyle(
+                        color: Colors.black87,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 15,
+                      ),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                const Row(
+                  children: [
+                    Expanded(child: Divider(color: Colors.white12)),
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 10),
+                      child: Text(
+                        'Hoặc đăng nhập bằng Email',
+                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                      ),
+                    ),
+                    Expanded(child: Divider(color: Colors.white12)),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _emailCtrl,
+                  enabled: !_submitting,
+                  keyboardType: TextInputType.emailAddress,
+                  textInputAction: TextInputAction.next,
+                  decoration: InputDecoration(
+                    labelText: 'Email',
+                    prefixIcon: const Icon(Icons.email_outlined),
+                    filled: true,
+                    fillColor: const Color(0xFF1F242E),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _passwordCtrl,
+                  enabled: !_submitting,
+                  obscureText: _obscurePassword,
+                  textInputAction: TextInputAction.done,
+                  onSubmitted: (_) => _handleEmailLogin(),
+                  decoration: InputDecoration(
+                    labelText: 'Mật khẩu',
+                    prefixIcon: const Icon(Icons.lock_outline),
+                    suffixIcon: IconButton(
+                      icon: Icon(_obscurePassword
+                          ? Icons.visibility_off
+                          : Icons.visibility),
+                      onPressed: () =>
+                          setState(() => _obscurePassword = !_obscurePassword),
+                    ),
+                    filled: true,
+                    fillColor: const Color(0xFF1F242E),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+                if (_errorText != null) ...[
+                  const SizedBox(height: 10),
+                  Text(
+                    _errorText!,
+                    style:
+                        const TextStyle(color: Colors.redAccent, fontSize: 13),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                SizedBox(
+                  height: 48,
+                  child: ElevatedButton(
+                    onPressed: _submitting ? null : _handleEmailLogin,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF6C5CE7),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: _submitting
+                        ? const SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.5,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Text(
+                            'Đăng nhập bằng Email',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 15,
+                            ),
+                          ),
+                  ),
+                ),
+              ] else ...[
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1F242E),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: Colors.white12),
+                  ),
+                  child: Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 22,
+                        backgroundColor: const Color(0xFF6C5CE7),
+                        child: Text(
+                          _account.displayName.substring(0, 1).toUpperCase(),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 18,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _account.displayName,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 15,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0x336C5CE7),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    _account.planName.toUpperCase(),
+                                    style: const TextStyle(
+                                      color: Color(0xFFA29BFE),
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (_account.email.isNotEmpty) ...[
+                              const SizedBox(height: 2),
+                              Text(
+                                _account.email,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white60, fontSize: 12),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    _buildCreditCard(
+                        'Credits trả phí', _account.points, Colors.amberAccent),
+                    const SizedBox(width: 10),
+                    _buildCreditCard('Credits miễn phí', _account.freePoints,
+                        Colors.lightBlueAccent),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (!_account.claimedPoints)
+                  SizedBox(
+                    height: 46,
+                    child: ElevatedButton.icon(
+                      onPressed: _claiming ? null : _handleClaimCredits,
+                      icon: _claiming
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.card_giftcard,
+                              color: Colors.white),
+                      label: Text(
+                        'Nhận điểm thưởng hôm nay (+${_account.canClaimPoints > 0 ? _account.canClaimPoints : 0})',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.green.shade700,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0x1F2ECC71),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.check_circle,
+                            size: 18, color: Colors.greenAccent),
+                        SizedBox(width: 8),
+                        Text(
+                          'Đã nhận điểm thưởng hôm nay',
+                          style: TextStyle(
+                            color: Colors.greenAccent,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 8),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Tự động dùng Credits khi hết lượt miễn phí',
+                    style: TextStyle(fontSize: 14),
+                  ),
+                  activeColor: const Color(0xFF6C5CE7),
+                  value: _autoUseCredits,
+                  onChanged: (val) {
+                    setState(() => _autoUseCredits = val);
+                    widget.onToggleAutoCredits(val);
+                  },
+                ),
+                if (_errorText != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _errorText!,
+                    style:
+                        const TextStyle(color: Colors.redAccent, fontSize: 13),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _refreshing
+                            ? null
+                            : () => _refresh(verifyWithServer: true),
+                        icon: _refreshing
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.refresh, size: 18),
+                        label: const Text('Làm mới'),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          widget.onOpenWeb();
+                        },
+                        icon: const Icon(Icons.open_in_browser, size: 18),
+                        label: const Text('Mở Web'),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          Navigator.of(context).pop();
+                          await widget.onLogout();
+                        },
+                        icon: const Icon(Icons.logout, size: 18),
+                        label: const Text('Đăng xuất'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.redAccent,
+                          side: const BorderSide(color: Colors.redAccent),
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
