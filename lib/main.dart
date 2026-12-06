@@ -70,10 +70,135 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
 
   File? _sourceFace;
   List<BatchItem> _targets = [];
+  List<File> _galleryFiles = [];
   bool _isRunning = false;
+  bool _isSavingAll = false;
   bool _showWebDebug = false;
+  int _currentTab = 0;
   int _completedCount = 0;
   String _statusLog = 'Sẵn sàng';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAppGallery();
+  }
+
+  Future<Directory> _getAppGalleryDir() async {
+    try {
+      final String? dirPath =
+          await _galleryChannel.invokeMethod<String>('getGalleryDir');
+      if (dirPath != null && dirPath.isNotEmpty) {
+        final dir = Directory(dirPath);
+        if (!await dir.exists()) await dir.create(recursive: true);
+        return dir;
+      }
+    } catch (_) {}
+    final fallback = Directory('${Directory.systemTemp.path}/aifaceswap_gallery');
+    if (!await fallback.exists()) await fallback.create(recursive: true);
+    return fallback;
+  }
+
+  Future<void> _loadAppGallery() async {
+    try {
+      final dir = await _getAppGalleryDir();
+      final List<File> files = dir
+          .listSync()
+          .whereType<File>()
+          .where((f) {
+            final lower = f.path.toLowerCase();
+            return lower.endsWith('.jpg') ||
+                lower.endsWith('.jpeg') ||
+                lower.endsWith('.png') ||
+                lower.endsWith('.webp');
+          })
+          .toList();
+      files.sort((a, b) => b.path.compareTo(a.path));
+      if (mounted) {
+        setState(() => _galleryFiles = files);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveToAppGallery(Uint8List bytes, int index) async {
+    try {
+      final dir = await _getAppGalleryDir();
+      final format = _detectImageFormat(bytes);
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
+      final file = File('${dir.path}/faceswap_${timestamp}_$index.${format.ext}');
+      await file.writeAsBytes(bytes);
+      if (mounted) {
+        setState(() {
+          _galleryFiles = [file, ..._galleryFiles];
+        });
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _downloadGalleryFile(File file, int index) async {
+    try {
+      final bytes = await file.readAsBytes();
+      await _saveImageToGallery(bytes, index + 1);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content:
+                Text('Đã tải ảnh #${index + 1} vào Thư viện (AIFaceSwap_Auto)'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Lỗi tải ảnh: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+    }
+  }
+
+  Future<void> _downloadAllGallery() async {
+    if (_galleryFiles.isEmpty || _isSavingAll) return;
+    setState(() => _isSavingAll = true);
+    int saved = 0;
+    for (int i = 0; i < _galleryFiles.length; i++) {
+      try {
+        final bytes = await _galleryFiles[i].readAsBytes();
+        await _saveImageToGallery(bytes, i + 1);
+        saved++;
+      } catch (_) {}
+    }
+    if (mounted) {
+      setState(() => _isSavingAll = false);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+                'Đã tải $saved/${_galleryFiles.length} ảnh vào Thư viện (AIFaceSwap_Auto)'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    }
+  }
+
+  Future<void> _deleteGalleryFile(File file) async {
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+      if (mounted) {
+        setState(() {
+          _galleryFiles.removeWhere((f) => f.path == file.path);
+        });
+      }
+    } catch (_) {}
+  }
 
   _ImageFormat _detectImageFormat(Uint8List bytes) {
     if (bytes.length >= 12 &&
@@ -672,6 +797,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
 
           if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
             await _saveImageToGallery(response.bodyBytes, i + 1);
+            await _saveToAppGallery(response.bodyBytes, i + 1);
             setState(() {
               _targets[i].resultBytes = response.bodyBytes;
               _targets[i].status = ItemStatus.done;
@@ -720,6 +846,33 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
     }
   }
 
+  Future<void> _downloadSingleImage(BatchItem item, int index) async {
+    final bytes = item.resultBytes;
+    if (bytes == null) return;
+    try {
+      await _saveImageToGallery(bytes, index + 1);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Đã tải ảnh #${index + 1} vào Thư viện (AIFaceSwap_Auto)'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Lỗi tải ảnh #${index + 1}: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+    }
+  }
+
   void _showItemDialog(BatchItem item, int index) {
     if (item.resultBytes != null) {
       showDialog<void>(
@@ -748,7 +901,28 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                   child: Image.memory(item.resultBytes!, fit: BoxFit.contain),
                 ),
               ),
-              const SizedBox(height: 12),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                child: SizedBox(
+                  width: double.infinity,
+                  height: 44,
+                  child: ElevatedButton.icon(
+                    onPressed: () => _downloadSingleImage(item, index),
+                    icon: const Icon(Icons.download, color: Colors.white),
+                    label: const Text(
+                      'Tải ảnh về máy',
+                      style: TextStyle(
+                          color: Colors.white, fontWeight: FontWeight.w600),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF6C5CE7),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -769,6 +943,203 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
         ),
       );
     }
+  }
+
+  void _showGalleryDialog(File file, int index) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: const Color(0xFF1A1D24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('Bộ sưu tập #${index + 1}',
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.of(ctx).pop(),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: InteractiveViewer(
+                child: Image.file(file, fit: BoxFit.contain),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: SizedBox(
+                      height: 44,
+                      child: ElevatedButton.icon(
+                        onPressed: () => _downloadGalleryFile(file, index),
+                        icon: const Icon(Icons.download, color: Colors.white),
+                        label: const Text(
+                          'Tải về máy',
+                          style: TextStyle(
+                              color: Colors.white, fontWeight: FontWeight.w600),
+                        ),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF6C5CE7),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  SizedBox(
+                    height: 44,
+                    child: OutlinedButton(
+                      onPressed: () async {
+                        Navigator.of(ctx).pop();
+                        await _deleteGalleryFile(file);
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.redAccent,
+                        side: const BorderSide(color: Colors.redAccent),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Icon(Icons.delete_outline),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGalleryTab() {
+    return Container(
+      color: const Color(0xFF0F1115),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                'Bộ sưu tập (${_galleryFiles.length} ảnh)',
+                style:
+                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+              ),
+              if (_galleryFiles.isNotEmpty)
+                TextButton.icon(
+                  onPressed: _isSavingAll ? null : _downloadAllGallery,
+                  icon: _isSavingAll
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.download),
+                  label: Text(_isSavingAll ? 'Đang tải...' : 'Tải tất cả'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Expanded(
+            child: _galleryFiles.isEmpty
+                ? Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF1A1D24),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: const Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.collections_outlined,
+                              size: 48, color: Colors.white24),
+                          SizedBox(height: 10),
+                          Text(
+                            'Chưa có ảnh kết quả nào',
+                            style: TextStyle(color: Colors.white54),
+                          ),
+                          SizedBox(height: 4),
+                          Text(
+                            'Ảnh sau khi ghép xong sẽ tự động hiện ở đây',
+                            style:
+                                TextStyle(color: Colors.white38, fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : GridView.builder(
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                    ),
+                    itemCount: _galleryFiles.length,
+                    itemBuilder: (context, index) {
+                      final file = _galleryFiles[index];
+                      return GestureDetector(
+                        onTap: () => _showGalleryDialog(file, index),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Image.file(
+                                file,
+                                fit: BoxFit.cover,
+                                cacheWidth: 400,
+                              ),
+                              Positioned(
+                                right: 6,
+                                bottom: 6,
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () =>
+                                      _downloadGalleryFile(file, index),
+                                  child: Container(
+                                    padding: const EdgeInsets.all(6),
+                                    decoration: const BoxDecoration(
+                                      color: Color(0xEB6C5CE7),
+                                      shape: BoxShape.circle,
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: Colors.black45,
+                                          blurRadius: 4,
+                                        ),
+                                      ],
+                                    ),
+                                    child: const Icon(
+                                      Icons.download,
+                                      color: Colors.white,
+                                      size: 16,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -851,7 +1222,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                 ),
               ),
             ),
-          if (!_showWebDebug)
+          if (!_showWebDebug && _currentTab == 0)
             Container(
               color: const Color(0xFF0F1115),
               padding: const EdgeInsets.all(16),
@@ -947,13 +1318,59 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                                               fit: BoxFit.cover)
                                           : Image.file(item.file,
                                               fit: BoxFit.cover),
-                                      Container(
-                                        color: item.status == ItemStatus.done
-                                            ? Colors.black12
-                                            : Colors.black38,
-                                        child: Center(
-                                            child: _statusIcon(item.status)),
-                                      ),
+                                      if (item.status != ItemStatus.done ||
+                                          item.resultBytes == null)
+                                        Container(
+                                          color: Colors.black38,
+                                          child: Center(
+                                              child: _statusIcon(item.status)),
+                                        ),
+                                      if (item.status == ItemStatus.done &&
+                                          item.resultBytes != null) ...[
+                                        Positioned(
+                                          top: 4,
+                                          left: 4,
+                                          child: Container(
+                                            padding: const EdgeInsets.all(2),
+                                            decoration: const BoxDecoration(
+                                              color: Colors.black54,
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: const Icon(
+                                              Icons.check_circle,
+                                              color: Colors.greenAccent,
+                                              size: 16,
+                                            ),
+                                          ),
+                                        ),
+                                        Positioned(
+                                          right: 4,
+                                          bottom: 4,
+                                          child: GestureDetector(
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => _downloadSingleImage(
+                                                item, index),
+                                            child: Container(
+                                              padding: const EdgeInsets.all(6),
+                                              decoration: const BoxDecoration(
+                                                color: Color(0xEB6C5CE7),
+                                                shape: BoxShape.circle,
+                                                boxShadow: [
+                                                  BoxShadow(
+                                                    color: Colors.black45,
+                                                    blurRadius: 4,
+                                                  ),
+                                                ],
+                                              ),
+                                              child: const Icon(
+                                                Icons.download,
+                                                color: Colors.white,
+                                                size: 16,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ],
                                   ),
                                 ),
@@ -1008,8 +1425,30 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                 ],
               ),
             ),
+          if (!_showWebDebug && _currentTab == 1) _buildGalleryTab(),
         ],
       ),
+      bottomNavigationBar: _showWebDebug
+          ? null
+          : BottomNavigationBar(
+              currentIndex: _currentTab,
+              onTap: (index) => setState(() => _currentTab = index),
+              backgroundColor: const Color(0xFF151820),
+              selectedItemColor: const Color(0xFF6C5CE7),
+              unselectedItemColor: Colors.white54,
+              items: [
+                const BottomNavigationBarItem(
+                  icon: Icon(Icons.auto_fix_high),
+                  label: 'Tạo ảnh',
+                ),
+                BottomNavigationBarItem(
+                  icon: const Icon(Icons.collections),
+                  label: _galleryFiles.isEmpty
+                      ? 'Bộ sưu tập'
+                      : 'Bộ sưu tập (${_galleryFiles.length})',
+                ),
+              ],
+            ),
     );
   }
 

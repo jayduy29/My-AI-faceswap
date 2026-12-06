@@ -100,6 +100,14 @@ jobs:
                           } catch (e: Exception) {
                               result.error("SAVE_ERROR", e.message, null)
                           }
+                      } else if (call.method == "getGalleryDir") {
+                          try {
+                              val dir = File(applicationContext.filesDir, "gallery")
+                              if (!dir.exists()) dir.mkdirs()
+                              result.success(dir.absolutePath)
+                          } catch (e: Exception) {
+                              result.error("DIR_ERROR", e.message, null)
+                          }
                       } else {
                           result.notImplemented()
                       }
