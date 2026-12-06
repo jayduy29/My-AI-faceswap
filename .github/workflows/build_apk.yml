@@ -20,8 +20,9 @@ jobs:
       - name: Setup clean Android scaffold
         run: |
           cp pubspec.yaml pubspec.yaml.bak
-          rm -rf android
+          rm -rf android test
           flutter create --platforms=android --org com.jayduy --project-name faceswap_auto_20 .
+          rm -rf test
           mv pubspec.yaml.bak pubspec.yaml
       - name: Configure Android permissions, SDK 35 & MediaStore gallery saver
         run: |
