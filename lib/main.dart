@@ -6,7 +6,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
-import 'package:gal/gal.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -56,6 +55,25 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
   bool _showWebDebug = false;
   int _completedCount = 0;
   String _statusLog = 'Sẵn sàng';
+
+  // Hàm lưu trực tiếp ảnh vào thư mục Pictures/AIFaceSwap_Auto của Android
+  Future<void> _saveImageToGallery(Uint8List bytes, int index) async {
+    try {
+      final dir = Directory('/storage/emulated/0/Pictures/AIFaceSwap_Auto');
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
+      final file = File('${dir.path}/faceswap_${timestamp}_$index.jpg');
+      await file.writeAsBytes(bytes);
+    } catch (_) {
+      // Dự phòng lưu vào thư mục Download nếu Android chặn quyền ghi Pictures
+      final fallbackDir = Directory('/storage/emulated/0/Download');
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
+      final file = File('${fallbackDir.path}/faceswap_${timestamp}_$index.jpg');
+      await file.writeAsBytes(bytes);
+    }
+  }
 
   Future<void> _pickSourceFace() async {
     if (_isRunning) return;
@@ -177,12 +195,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
         if (resultImgUrl != null) {
           final response = await http.get(Uri.parse(resultImgUrl));
           if (response.statusCode == 200) {
-            await Gal.putImageBytes(response.bodyBytes, album: 'AIFaceSwap_Auto');
+            await _saveImageToGallery(response.bodyBytes, i + 1);
             setState(() {
               _targets[i].resultBytes = response.bodyBytes;
               _targets[i].status = ItemStatus.done;
               _completedCount++;
-              _statusLog = 'Đã lưu ảnh ${i + 1} vào thư viện!';
+              _statusLog = 'Đã lưu ảnh ${i + 1} vào Pictures/AIFaceSwap_Auto!';
             });
           } else {
             setState(() => _targets[i].status = ItemStatus.error);
