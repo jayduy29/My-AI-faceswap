@@ -17,8 +17,18 @@ jobs:
         with:
           flutter-version: '3.24.0'
           channel: 'stable'
-      - name: Initialize missing platform files
-        run: flutter create --platforms=android .
+      - name: Generate full Android structure
+        run: |
+          rm -rf android
+          flutter create --platforms=android --org com.jayduy .
+      - name: Inject permissions
+        run: |
+          python3 -c '
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p).read()
+          perms = "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\"/>\n    <application"
+          open(p, "w").write(s.replace("<application", perms, 1))
+          '
       - name: Get dependencies
         run: flutter pub get
       - name: Build APK
