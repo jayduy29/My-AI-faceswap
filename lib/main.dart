@@ -50,6 +50,12 @@ class _ImageFormat {
   const _ImageFormat(this.ext, this.mime);
 }
 
+class GalleryEntry {
+  final String uri;
+  final String name;
+  const GalleryEntry({required this.uri, required this.name});
+}
+
 class WebAutoSwapScreen extends StatefulWidget {
   const WebAutoSwapScreen({super.key});
 
@@ -57,8 +63,10 @@ class WebAutoSwapScreen extends StatefulWidget {
   State<WebAutoSwapScreen> createState() => _WebAutoSwapScreenState();
 }
 
-class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
+class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
+    with WidgetsBindingObserver {
   static const String _targetUrl = 'https://aifaceswap.io/';
+  static const String _albumName = 'AIFaceSwap_Auto';
   static const String _mobileUserAgent =
       'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
   static const MethodChannel _galleryChannel =
@@ -70,9 +78,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
 
   File? _sourceFace;
   List<BatchItem> _targets = [];
-  List<File> _galleryFiles = [];
+  List<GalleryEntry> _galleryEntries = [];
+  final Map<String, Uint8List> _thumbCache = {};
+  final Set<String> _thumbLoading = {};
   bool _isRunning = false;
-  bool _isSavingAll = false;
+  bool _isLoadingGallery = false;
   bool _showWebDebug = false;
   int _currentTab = 0;
   int _completedCount = 0;
@@ -81,71 +91,137 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
   @override
   void initState() {
     super.initState();
-    _loadAppGallery();
+    WidgetsBinding.instance.addObserver(this);
+    _initGallery();
   }
 
-  Future<Directory> _getAppGalleryDir() async {
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _loadAppGallery();
+    }
+  }
+
+  Future<void> _initGallery() async {
     try {
-      final String? dirPath =
-          await _galleryChannel.invokeMethod<String>('getGalleryDir');
-      if (dirPath != null && dirPath.isNotEmpty) {
-        final dir = Directory(dirPath);
-        if (!await dir.exists()) await dir.create(recursive: true);
-        return dir;
-      }
+      await _galleryChannel.invokeMethod<bool>('requestReadPermission');
     } catch (_) {}
-    final fallback = Directory('${Directory.systemTemp.path}/aifaceswap_gallery');
-    if (!await fallback.exists()) await fallback.create(recursive: true);
-    return fallback;
+    await _loadAppGallery();
   }
 
   Future<void> _loadAppGallery() async {
+    if (_isLoadingGallery) return;
+    _isLoadingGallery = true;
     try {
-      final dir = await _getAppGalleryDir();
-      final List<File> files = dir
-          .listSync()
-          .whereType<File>()
-          .where((f) {
-            final lower = f.path.toLowerCase();
-            return lower.endsWith('.jpg') ||
-                lower.endsWith('.jpeg') ||
-                lower.endsWith('.png') ||
-                lower.endsWith('.webp');
-          })
-          .toList();
-      files.sort((a, b) => b.path.compareTo(a.path));
-      if (mounted) {
-        setState(() => _galleryFiles = files);
+      final List<dynamic>? rawList = await _galleryChannel.invokeMethod<List<dynamic>>(
+        'listGalleryImages',
+        {'album': _albumName},
+      );
+      final List<GalleryEntry> next = [];
+      if (rawList != null) {
+        for (final item in rawList) {
+          if (item is Map) {
+            final uri = (item['uri'] ?? '').toString();
+            final name = (item['name'] ?? '').toString();
+            if (uri.isNotEmpty) {
+              next.add(GalleryEntry(uri: uri, name: name));
+            }
+          }
+        }
       }
-    } catch (_) {}
+      final validUris = next.map((e) => e.uri).toSet();
+      _thumbCache.removeWhere((key, _) => !validUris.contains(key));
+      _thumbLoading.removeWhere((key) => !validUris.contains(key));
+      if (mounted) {
+        setState(() => _galleryEntries = next);
+      }
+    } catch (_) {
+      // Fallback đọc trực tiếp thư mục nếu ngoài MediaStore
+      try {
+        final dir = Directory('/storage/emulated/0/Pictures/$_albumName');
+        if (await dir.exists()) {
+          final files = dir.listSync().whereType<File>().toList()
+            ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+          final next = files
+              .map((f) => GalleryEntry(
+                    uri: f.path,
+                    name: f.path.split(Platform.pathSeparator).last,
+                  ))
+              .toList();
+          if (mounted) {
+            setState(() => _galleryEntries = next);
+          }
+        }
+      } catch (_) {}
+    } finally {
+      _isLoadingGallery = false;
+    }
   }
 
-  Future<void> _saveToAppGallery(Uint8List bytes, int index) async {
+  Future<void> _ensureThumbnail(String uri) async {
+    if (_thumbCache.containsKey(uri) || _thumbLoading.contains(uri)) return;
+    _thumbLoading.add(uri);
     try {
-      final dir = await _getAppGalleryDir();
-      final format = _detectImageFormat(bytes);
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final file = File('${dir.path}/faceswap_${timestamp}_$index.${format.ext}');
-      await file.writeAsBytes(bytes);
-      if (mounted) {
+      final Uint8List? bytes = await _galleryChannel.invokeMethod<Uint8List>(
+        'getThumbnail',
+        {'uri': uri, 'size': 320},
+      );
+      if (!mounted) return;
+      if (bytes != null && bytes.isNotEmpty) {
         setState(() {
-          _galleryFiles = [file, ..._galleryFiles];
+          _thumbCache[uri] = bytes;
         });
+      } else {
+        // Ảnh đã bị di chuyển hoặc xóa khỏi thư mục -> đồng bộ lại danh sách
+        _loadAppGallery();
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _thumbLoading.remove(uri);
+    }
   }
 
-  Future<void> _downloadGalleryFile(File file, int index) async {
+  Future<Uint8List?> _readGalleryImageBytes(String uri) async {
     try {
-      final bytes = await file.readAsBytes();
+      return await _galleryChannel.invokeMethod<Uint8List>(
+        'readImageBytes',
+        {'uri': uri},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _downloadGalleryEntry(GalleryEntry entry, int index) async {
+    try {
+      final bytes = await _readGalleryImageBytes(entry.uri);
+      if (bytes == null || bytes.isEmpty) {
+        await _loadAppGallery();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('Ảnh không còn trong thư mục AIFaceSwap_Auto'),
+            ),
+          );
+        return;
+      }
       await _saveImageToGallery(bytes, index + 1);
+      await _loadAppGallery();
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
             content:
-                Text('Đã tải ảnh #${index + 1} vào Thư viện (AIFaceSwap_Auto)'),
+                Text('Đã lưu bản sao ảnh #${index + 1} vào Pictures/$_albumName'),
             duration: const Duration(seconds: 2),
           ),
         );
@@ -162,42 +238,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
     }
   }
 
-  Future<void> _downloadAllGallery() async {
-    if (_galleryFiles.isEmpty || _isSavingAll) return;
-    setState(() => _isSavingAll = true);
-    int saved = 0;
-    for (int i = 0; i < _galleryFiles.length; i++) {
-      try {
-        final bytes = await _galleryFiles[i].readAsBytes();
-        await _saveImageToGallery(bytes, i + 1);
-        saved++;
-      } catch (_) {}
-    }
-    if (mounted) {
-      setState(() => _isSavingAll = false);
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(
-          SnackBar(
-            content: Text(
-                'Đã tải $saved/${_galleryFiles.length} ảnh vào Thư viện (AIFaceSwap_Auto)'),
-            duration: const Duration(seconds: 2),
-          ),
-        );
-    }
-  }
-
-  Future<void> _deleteGalleryFile(File file) async {
+  Future<void> _deleteGalleryEntry(GalleryEntry entry) async {
     try {
-      if (await file.exists()) {
-        await file.delete();
-      }
-      if (mounted) {
-        setState(() {
-          _galleryFiles.removeWhere((f) => f.path == file.path);
-        });
-      }
+      await _galleryChannel.invokeMethod<bool>(
+        'deleteGalleryImage',
+        {'uri': entry.uri},
+      );
     } catch (_) {}
+    _thumbCache.remove(entry.uri);
+    await _loadAppGallery();
   }
 
   _ImageFormat _detectImageFormat(Uint8List bytes) {
@@ -797,7 +846,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
 
           if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
             await _saveImageToGallery(response.bodyBytes, i + 1);
-            await _saveToAppGallery(response.bodyBytes, i + 1);
+            await _loadAppGallery();
             setState(() {
               _targets[i].resultBytes = response.bodyBytes;
               _targets[i].status = ItemStatus.done;
@@ -851,6 +900,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
     if (bytes == null) return;
     try {
       await _saveImageToGallery(bytes, index + 1);
+      await _loadAppGallery();
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -945,7 +995,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
     }
   }
 
-  void _showGalleryDialog(File file, int index) {
+  void _showGalleryDialog(GalleryEntry entry, int index) {
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog(
@@ -958,8 +1008,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Text('Bộ sưu tập #${index + 1}',
-                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                  Expanded(
+                    child: Text(
+                      entry.name.isNotEmpty ? entry.name : 'Bộ sưu tập #${index + 1}',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
                   IconButton(
                     icon: const Icon(Icons.close),
                     onPressed: () => Navigator.of(ctx).pop(),
@@ -968,8 +1023,31 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
               ),
             ),
             Flexible(
-              child: InteractiveViewer(
-                child: Image.file(file, fit: BoxFit.contain),
+              child: FutureBuilder<Uint8List?>(
+                future: _readGalleryImageBytes(entry.uri),
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return const SizedBox(
+                      height: 220,
+                      child: Center(child: CircularProgressIndicator()),
+                    );
+                  }
+                  final bytes = snapshot.data;
+                  if (bytes == null || bytes.isEmpty) {
+                    return const SizedBox(
+                      height: 160,
+                      child: Center(
+                        child: Text(
+                          'Ảnh đã bị dời đi hoặc xóa khỏi thư mục',
+                          style: TextStyle(color: Colors.white54),
+                        ),
+                      ),
+                    );
+                  }
+                  return InteractiveViewer(
+                    child: Image.memory(bytes, fit: BoxFit.contain),
+                  );
+                },
               ),
             ),
             Padding(
@@ -980,10 +1058,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                     child: SizedBox(
                       height: 44,
                       child: ElevatedButton.icon(
-                        onPressed: () => _downloadGalleryFile(file, index),
+                        onPressed: () => _downloadGalleryEntry(entry, index),
                         icon: const Icon(Icons.download, color: Colors.white),
                         label: const Text(
-                          'Tải về máy',
+                          'Lưu bản sao',
                           style: TextStyle(
                               color: Colors.white, fontWeight: FontWeight.w600),
                         ),
@@ -1002,7 +1080,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                     child: OutlinedButton(
                       onPressed: () async {
                         Navigator.of(ctx).pop();
-                        await _deleteGalleryFile(file);
+                        await _deleteGalleryEntry(entry);
                       },
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.redAccent,
@@ -1033,109 +1111,138 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                'Bộ sưu tập (${_galleryFiles.length} ảnh)',
-                style:
-                    const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Bộ sưu tập (${_galleryEntries.length} ảnh)',
+                    style: const TextStyle(
+                        fontWeight: FontWeight.w600, fontSize: 16),
+                  ),
+                  const Text(
+                    'Đồng bộ trực tiếp thư mục Pictures/$_albumName',
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                ],
               ),
-              if (_galleryFiles.isNotEmpty)
-                TextButton.icon(
-                  onPressed: _isSavingAll ? null : _downloadAllGallery,
-                  icon: _isSavingAll
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.download),
-                  label: Text(_isSavingAll ? 'Đang tải...' : 'Tải tất cả'),
-                ),
+              IconButton(
+                onPressed: _loadAppGallery,
+                tooltip: 'Làm mới danh sách',
+                icon: const Icon(Icons.refresh, color: Colors.white70),
+              ),
             ],
           ),
           const SizedBox(height: 10),
           Expanded(
-            child: _galleryFiles.isEmpty
-                ? Container(
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1A1D24),
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                    child: const Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.collections_outlined,
-                              size: 48, color: Colors.white24),
-                          SizedBox(height: 10),
-                          Text(
-                            'Chưa có ảnh kết quả nào',
-                            style: TextStyle(color: Colors.white54),
+            child: RefreshIndicator(
+              onRefresh: _loadAppGallery,
+              child: _galleryEntries.isEmpty
+                  ? ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: [
+                        Container(
+                          height: 360,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1A1D24),
+                            borderRadius: BorderRadius.circular(16),
                           ),
-                          SizedBox(height: 4),
-                          Text(
-                            'Ảnh sau khi ghép xong sẽ tự động hiện ở đây',
-                            style:
-                                TextStyle(color: Colors.white38, fontSize: 12),
+                          child: const Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.collections_outlined,
+                                    size: 48, color: Colors.white24),
+                                SizedBox(height: 10),
+                                Text(
+                                  'Chưa có ảnh nào trong Pictures/AIFaceSwap_Auto',
+                                  style: TextStyle(color: Colors.white54),
+                                ),
+                                SizedBox(height: 4),
+                                Text(
+                                  'Kéo xuống để làm mới nếu bạn vừa thay đổi thư mục',
+                                  style: TextStyle(
+                                      color: Colors.white38, fontSize: 12),
+                                ),
+                              ],
+                            ),
                           ),
-                        ],
+                        ),
+                      ],
+                    )
+                  : GridView.builder(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 3,
+                        crossAxisSpacing: 8,
+                        mainAxisSpacing: 8,
                       ),
-                    ),
-                  )
-                : GridView.builder(
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      crossAxisSpacing: 8,
-                      mainAxisSpacing: 8,
-                    ),
-                    itemCount: _galleryFiles.length,
-                    itemBuilder: (context, index) {
-                      final file = _galleryFiles[index];
-                      return GestureDetector(
-                        onTap: () => _showGalleryDialog(file, index),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              Image.file(
-                                file,
-                                fit: BoxFit.cover,
-                                cacheWidth: 400,
-                              ),
-                              Positioned(
-                                right: 6,
-                                bottom: 6,
-                                child: GestureDetector(
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: () =>
-                                      _downloadGalleryFile(file, index),
-                                  child: Container(
-                                    padding: const EdgeInsets.all(6),
-                                    decoration: const BoxDecoration(
-                                      color: Color(0xEB6C5CE7),
-                                      shape: BoxShape.circle,
-                                      boxShadow: [
-                                        BoxShadow(
-                                          color: Colors.black45,
-                                          blurRadius: 4,
+                      itemCount: _galleryEntries.length,
+                      itemBuilder: (context, index) {
+                        final entry = _galleryEntries[index];
+                        final thumbBytes = _thumbCache[entry.uri];
+                        if (thumbBytes == null) {
+                          _ensureThumbnail(entry.uri);
+                        }
+                        return GestureDetector(
+                          onTap: () => _showGalleryDialog(entry, index),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                thumbBytes != null
+                                    ? Image.memory(
+                                        thumbBytes,
+                                        fit: BoxFit.cover,
+                                      )
+                                    : Container(
+                                        color: const Color(0xFF1A1D24),
+                                        child: const Center(
+                                          child: SizedBox(
+                                            width: 20,
+                                            height: 20,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white38,
+                                            ),
+                                          ),
                                         ),
-                                      ],
-                                    ),
-                                    child: const Icon(
-                                      Icons.download,
-                                      color: Colors.white,
-                                      size: 16,
+                                      ),
+                                Positioned(
+                                  right: 6,
+                                  bottom: 6,
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () =>
+                                        _downloadGalleryEntry(entry, index),
+                                    child: Container(
+                                      padding: const EdgeInsets.all(6),
+                                      decoration: const BoxDecoration(
+                                        color: Color(0xEB6C5CE7),
+                                        shape: BoxShape.circle,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black45,
+                                            blurRadius: 4,
+                                          ),
+                                        ],
+                                      ),
+                                      child: const Icon(
+                                        Icons.download,
+                                        color: Colors.white,
+                                        size: 16,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      );
-                    },
-                  ),
+                        );
+                      },
+                    ),
+            ),
           ),
         ],
       ),
@@ -1149,8 +1256,23 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('FaceSwap Auto 20',
-            style: TextStyle(fontWeight: FontWeight.bold)),
+        title: Row(
+          children: [
+            Container(
+              width: 30,
+              height: 30,
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Image.asset('assets/app_logo.png', fit: BoxFit.contain),
+            ),
+            const SizedBox(width: 10),
+            const Text('FaceSwap Auto 20',
+                style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [
@@ -1432,7 +1554,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
           ? null
           : BottomNavigationBar(
               currentIndex: _currentTab,
-              onTap: (index) => setState(() => _currentTab = index),
+              onTap: (index) {
+                setState(() => _currentTab = index);
+                if (index == 1) {
+                  _loadAppGallery();
+                }
+              },
               backgroundColor: const Color(0xFF151820),
               selectedItemColor: const Color(0xFF6C5CE7),
               unselectedItemColor: Colors.white54,
@@ -1443,9 +1570,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                 ),
                 BottomNavigationBarItem(
                   icon: const Icon(Icons.collections),
-                  label: _galleryFiles.isEmpty
+                  label: _galleryEntries.isEmpty
                       ? 'Bộ sưu tập'
-                      : 'Bộ sưu tập (${_galleryFiles.length})',
+                      : 'Bộ sưu tập (${_galleryEntries.length})',
                 ),
               ],
             ),
