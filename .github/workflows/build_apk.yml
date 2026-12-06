@@ -17,11 +17,28 @@ jobs:
         with:
           flutter-version: '3.24.0'
           channel: 'stable'
-      - name: Generate full Android structure
+      - name: Setup clean project & pubspec
         run: |
-          rm -rf android
-          flutter create --platforms=android --org com.jayduy .
-      - name: Inject permissions
+          rm -rf android pubspec.yaml
+          flutter create --platforms=android --org com.jayduy --project-name faceswap_auto_20 .
+          cat << 'EOF' > pubspec.yaml
+          name: faceswap_auto_20
+          description: Auto batch face swap
+          publish_to: 'none'
+          version: 1.0.0+1
+          environment:
+            sdk: '>=3.2.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            flutter_inappwebview: ^6.0.0
+            image_picker: ^1.0.7
+            http: ^1.2.0
+            gal: ^2.3.0
+          flutter:
+            uses-material-design: true
+          EOF
+      - name: Inject Android permissions
         run: |
           python3 -c '
           p = "android/app/src/main/AndroidManifest.xml"
