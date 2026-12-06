@@ -17,41 +17,141 @@ jobs:
         with:
           flutter-version: '3.27.4'
           channel: 'stable'
-      - name: Setup clean project & pubspec
+      - name: Setup clean Android scaffold
         run: |
-          rm -rf android pubspec.yaml
+          cp pubspec.yaml pubspec.yaml.bak
+          rm -rf android
           flutter create --platforms=android --org com.jayduy --project-name faceswap_auto_20 .
-          cat << 'EOF' > pubspec.yaml
-          name: faceswap_auto_20
-          description: Auto batch face swap
-          publish_to: 'none'
-          version: 1.0.0+1
-          environment:
-            sdk: '>=3.2.0 <4.0.0'
-          dependencies:
-            flutter:
-              sdk: flutter
-            flutter_inappwebview: ^6.0.0
-            image_picker: ^1.0.7
-            http: ^1.2.0
-          flutter:
-            uses-material-design: true
-          EOF
-      - name: Inject Android permissions & SDK 35
+          mv pubspec.yaml.bak pubspec.yaml
+      - name: Configure Android permissions, SDK 35 & MediaStore gallery saver
         run: |
-          python3 -c '
-          p = "android/app/src/main/AndroidManifest.xml"
-          s = open(p).read()
-          perms = "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\"/>\n    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\"/>\n    <application"
-          open(p, "w").write(s.replace("<application", perms, 1))
+          python3 << 'PYEOF'
+          import glob, re
 
-          g = "android/app/build.gradle"
-          gs = open(g).read()
-          gs = gs.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 35").replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 35")
-          open(g, "w").write(gs)
-          '
+          # 1. AndroidManifest.xml
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          s = open(manifest_path, "r", encoding="utf-8").read()
+          perms = (
+              '<uses-permission android:name="android.permission.INTERNET"/>\n'
+              '    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>\n'
+              '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>\n'
+              '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n'
+              '    <application'
+          )
+          s = s.replace("<application", perms, 1)
+          s = re.sub(r'android:label="[^"]*"', 'android:label="FaceSwap Auto 20"', s, count=1)
+          if "usesCleartextTraffic" not in s:
+              s = s.replace('<application', '<application\n        android:usesCleartextTraffic="true"', 1)
+          open(manifest_path, "w", encoding="utf-8").write(s)
+
+          # 2. app/build.gradle(.kts) -> compileSdk = 35
+          for g in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
+              try:
+                  gs = open(g, "r", encoding="utf-8").read()
+              except FileNotFoundError:
+                  continue
+              gs = (
+                  gs.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 35")
+                    .replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 35")
+              )
+              open(g, "w", encoding="utf-8").write(gs)
+
+          # 3. MainActivity.kt -> native Android MediaStore gallery channel
+          matches = glob.glob("android/app/src/main/kotlin/**/MainActivity.kt", recursive=True)
+          assert matches, "MainActivity.kt not found"
+          kt_path = matches[0]
+          orig_kt = open(kt_path, "r", encoding="utf-8").read()
+          pkg_line = next((line.strip() for line in orig_kt.splitlines() if line.strip().startswith("package ")), "package com.jayduy.faceswap_auto_20")
+
+          kt_code = pkg_line + """
+
+          import android.content.ContentValues
+          import android.media.MediaScannerConnection
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.MediaStore
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.io.File
+          import java.io.FileOutputStream
+
+          class MainActivity : FlutterActivity() {
+              private val channelName = "com.jayduy.faceswap/gallery"
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
+                      if (call.method == "saveImage") {
+                          val bytes = call.argument<ByteArray>("bytes")
+                          val filename = call.argument<String>("filename") ?: "faceswap_${System.currentTimeMillis()}.jpg"
+                          val mimeType = call.argument<String>("mimeType") ?: "image/jpeg"
+                          val album = call.argument<String>("album") ?: "AIFaceSwap_Auto"
+
+                          if (bytes == null) {
+                              result.error("INVALID_ARGS", "bytes is null", null)
+                              return@setMethodCallHandler
+                          }
+
+                          try {
+                              val savedPath = saveToGallery(bytes, filename, mimeType, album)
+                              result.success(savedPath)
+                          } catch (e: Exception) {
+                              result.error("SAVE_ERROR", e.message, null)
+                          }
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+              }
+
+              private fun saveToGallery(bytes: ByteArray, filename: String, mimeType: String, album: String): String {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      val contentValues = ContentValues().apply {
+                          put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                          put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                          put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$album")
+                          put(MediaStore.MediaColumns.IS_PENDING, 1)
+                      }
+                      val resolver = applicationContext.contentResolver
+                      val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+                          ?: throw RuntimeException("Failed to create MediaStore entry")
+
+                      resolver.openOutputStream(uri)?.use { out ->
+                          out.write(bytes)
+                      } ?: throw RuntimeException("Failed to open output stream")
+
+                      contentValues.clear()
+                      contentValues.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                      resolver.update(uri, contentValues, null, null)
+                      return uri.toString()
+                  } else {
+                      val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                      val albumDir = File(picturesDir, album)
+                      if (!albumDir.exists()) albumDir.mkdirs()
+                      val outFile = File(albumDir, filename)
+                      FileOutputStream(outFile).use { it.write(bytes) }
+                      MediaScannerConnection.scanFile(
+                          applicationContext,
+                          arrayOf(outFile.absolutePath),
+                          arrayOf(mimeType),
+                          null
+                      )
+                      return outFile.absolutePath
+                  }
+              }
+          }
+          """
+          import textwrap
+          lines = kt_code.splitlines()
+          cleaned = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:]))
+          open(kt_path, "w", encoding="utf-8").write(cleaned)
+          print("Patched:", manifest_path, kt_path)
+          PYEOF
       - name: Get dependencies
         run: flutter pub get
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Build APK
         run: flutter build apk --release
       - name: Upload APK Artifact

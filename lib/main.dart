@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:http/http.dart' as http;
@@ -34,8 +35,20 @@ class BatchItem {
   final File file;
   ItemStatus status;
   Uint8List? resultBytes;
+  String? errorMessage;
 
-  BatchItem({required this.file, this.status = ItemStatus.waiting});
+  BatchItem({
+    required this.file,
+    this.status = ItemStatus.waiting,
+    this.resultBytes,
+    this.errorMessage,
+  });
+}
+
+class _ImageFormat {
+  final String ext;
+  final String mime;
+  const _ImageFormat(this.ext, this.mime);
 }
 
 class WebAutoSwapScreen extends StatefulWidget {
@@ -46,8 +59,15 @@ class WebAutoSwapScreen extends StatefulWidget {
 }
 
 class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
+  static const String _targetUrl = 'https://aifaceswap.io/';
+  static const String _mobileUserAgent =
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
+  static const MethodChannel _galleryChannel =
+      MethodChannel('com.jayduy.faceswap/gallery');
+
   final ImagePicker _picker = ImagePicker();
   InAppWebViewController? _webController;
+  Completer<void>? _pageLoadCompleter;
 
   File? _sourceFace;
   List<BatchItem> _targets = [];
@@ -56,28 +76,70 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
   int _completedCount = 0;
   String _statusLog = 'Sẵn sàng';
 
-  // Hàm lưu trực tiếp ảnh vào thư mục Pictures/AIFaceSwap_Auto của Android
+  _ImageFormat _detectImageFormat(Uint8List bytes) {
+    if (bytes.length >= 12 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      return const _ImageFormat('webp', 'image/webp');
+    }
+    if (bytes.length >= 4 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      return const _ImageFormat('png', 'image/png');
+    }
+    return const _ImageFormat('jpg', 'image/jpeg');
+  }
+
   Future<void> _saveImageToGallery(Uint8List bytes, int index) async {
+    final format = _detectImageFormat(bytes);
+    final timestamp = DateTime.now().millisecondsSinceEpoch;
+    final filename = 'faceswap_${timestamp}_$index.${format.ext}';
+
+    try {
+      await _galleryChannel.invokeMethod('saveImage', {
+        'bytes': bytes,
+        'filename': filename,
+        'mimeType': format.mime,
+        'album': 'AIFaceSwap_Auto',
+      });
+      return;
+    } catch (_) {
+      // Fallback nếu chạy ngoài Android hoặc kênh native chưa sẵn sàng
+    }
+
     try {
       final dir = Directory('/storage/emulated/0/Pictures/AIFaceSwap_Auto');
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final file = File('${dir.path}/faceswap_${timestamp}_$index.jpg');
+      final file = File('${dir.path}/$filename');
       await file.writeAsBytes(bytes);
     } catch (_) {
-      // Dự phòng lưu vào thư mục Download nếu Android chặn quyền ghi Pictures
       final fallbackDir = Directory('/storage/emulated/0/Download');
-      final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final file = File('${fallbackDir.path}/faceswap_${timestamp}_$index.jpg');
+      if (!await fallbackDir.exists()) {
+        await fallbackDir.create(recursive: true);
+      }
+      final file = File('${fallbackDir.path}/$filename');
       await file.writeAsBytes(bytes);
     }
   }
 
   Future<void> _pickSourceFace() async {
     if (_isRunning) return;
-    final XFile? picked = await _picker.pickImage(source: ImageSource.gallery, imageQuality: 90);
+    final XFile? picked = await _picker.pickImage(
+      source: ImageSource.gallery,
+      maxWidth: 1600,
+      maxHeight: 1600,
+      imageQuality: 88,
+    );
     if (picked != null) {
       setState(() => _sourceFace = File(picked.path));
     }
@@ -85,154 +147,648 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
 
   Future<void> _pickTargets() async {
     if (_isRunning) return;
-    final List<XFile> pickedList = await _picker.pickMultiImage(limit: 20, imageQuality: 90);
+    final List<XFile> pickedList = await _picker.pickMultiImage(
+      limit: 20,
+      maxWidth: 1600,
+      maxHeight: 1600,
+      imageQuality: 88,
+    );
     if (pickedList.isNotEmpty) {
       setState(() {
-        _targets = pickedList.take(20).map((x) => BatchItem(file: File(x.path))).toList();
+        _targets = pickedList
+            .take(20)
+            .map((x) => BatchItem(file: File(x.path)))
+            .toList();
         _completedCount = 0;
+        _statusLog = 'Đã chọn ${_targets.length} ảnh — sẵn sàng chạy';
       });
     }
   }
 
-  Future<void> _startBatchAutomation() async {
-    if (_sourceFace == null || _targets.isEmpty || _webController == null || _isRunning) return;
+  Future<void> _loadFreshPage() async {
+    if (_webController == null) return;
 
-    setState(() {
-      _isRunning = true;
-      _completedCount = 0;
-    });
+    // Xóa trạng thái task treo cũ trong localStorage (nếu có) trước khi tải lại
+    try {
+      await _webController!.evaluateJavascript(source: """
+        (function() {
+          try {
+            Object.keys(localStorage).forEach(function(k) {
+              if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
+            });
+          } catch (_) {}
+        })();
+      """);
+    } catch (_) {}
 
-    final String sourceBase64 = base64Encode(await _sourceFace!.readAsBytes());
+    _pageLoadCompleter = Completer<void>();
+    await _webController!.loadUrl(
+      urlRequest: URLRequest(url: WebUri(_targetUrl)),
+    );
 
-    for (int i = 0; i < _targets.length; i++) {
-      if (!mounted || !_isRunning) break;
+    try {
+      await _pageLoadCompleter!.future.timeout(const Duration(seconds: 20));
+    } catch (_) {
+      // Hết timeout onLoadStop vẫn thử chờ DOM mount bên dưới
+    }
+    await Future.delayed(const Duration(milliseconds: 1200));
+  }
 
-      setState(() {
-        _targets[i].status = ItemStatus.processing;
-        _statusLog = 'Đang tải trang cho ảnh ${i + 1}/${_targets.length}...';
-      });
+  Future<Map<String, dynamic>> _injectAndStartSwap({
+    required String targetB64,
+    required String targetName,
+    required String targetMime,
+    required String sourceB64,
+    required String sourceName,
+    required String sourceMime,
+    required bool forceUploadSource,
+  }) async {
+    const String jsBody = """
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      function base64ToFile(b64, name, mime) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new File([bytes], name, { type: mime });
+      }
+
+      function setFileInput(inputEl, file) {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        inputEl.files = dt.files;
+        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+
+      function isVisible(el) {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      }
+
+      function getResultUrl() {
+        const wrapper = document.querySelector('.result-wrapper');
+        if (!isVisible(wrapper)) return '';
+        const link = wrapper.querySelector('a[href*="imgurl="]');
+        if (link) {
+          try {
+            const u = new URL(link.href);
+            const imgUrl = u.searchParams.get('imgurl');
+            if (imgUrl && imgUrl.startsWith('http')) return imgUrl;
+          } catch (_) {}
+        }
+        const imgs = wrapper.querySelectorAll('.el-image img');
+        for (const img of imgs) {
+          const elImg = img.closest('.el-image');
+          if (elImg && !isVisible(elImg)) continue;
+          const src = img.src || '';
+          if (src.startsWith('http') && !src.includes('face_b0736509')) {
+            return src;
+          }
+        }
+        return '';
+      }
+
+      function findStartBtn() {
+        const root = document.getElementById('faceswap') || document;
+        const primaryBtns = Array.from(root.querySelectorAll('button.el-button--primary'));
+        const swapBtn = primaryBtns.find((b) => (b.innerText || '').toLowerCase().includes('swap'));
+        if (swapBtn) return swapBtn;
+        const allBtns = Array.from(root.querySelectorAll('button'));
+        return allBtns.find((b) => {
+          const t = (b.innerText || '').toLowerCase();
+          return t.includes('start face swapping') || t.includes('swap') || t.includes('generate');
+        }) || null;
+      }
 
       try {
-        await _webController!.loadUrl(
-          urlRequest: URLRequest(url: WebUri('https://aifaceswap.io/')),
-        );
-        await Future.delayed(const Duration(seconds: 4));
-
-        final String targetBase64 = base64Encode(await _targets[i].file.readAsBytes());
-
-        setState(() => _statusLog = 'Đang nạp ảnh ${i + 1} vào web...');
-
-        final String injectUploadAndClickJs = """
-          (async function() {
-            function base64ToFile(b64, name) {
-              const byteChars = atob(b64);
-              const byteNums = new Array(byteChars.length);
-              for (let j = 0; j < byteChars.length; j++) byteNums[j] = byteChars.charCodeAt(j);
-              return new File([new Uint8Array(byteNums)], name, { type: 'image/jpeg' });
+        // 1. Chờ Vue mount đủ 2 ô upload #sourceImage và #faceImage (tối đa 15s)
+        let targetInput = null;
+        let faceInput = null;
+        for (let k = 0; k < 30; k++) {
+          targetInput = document.querySelector('#sourceImage input[type="file"]');
+          faceInput = document.querySelector('#faceImage input[type="file"]');
+          if (!targetInput || !faceInput) {
+            const allInputs = document.querySelectorAll('#faceswap input[type="file"]');
+            if (allInputs.length >= 2) {
+              targetInput = allInputs[0];
+              faceInput = allInputs[1];
             }
-            function setInput(el, file) {
-              const dt = new DataTransfer();
-              dt.items.add(file);
-              el.files = dt.files;
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-            }
-
-            const inputs = document.querySelectorAll('input[type="file"]');
-            if (inputs.length < 2) return 'NO_INPUTS';
-
-            setInput(inputs[0], base64ToFile('$targetBase64', 'target_$i.jpg'));
-            await new Promise(r => setTimeout(r, 1200));
-            setInput(inputs[1], base64ToFile('$sourceBase64', 'source.jpg'));
-            await new Promise(r => setTimeout(r, 1500));
-
-            const btns = Array.from(document.querySelectorAll('button'));
-            const startBtn = btns.find(b => {
-              const txt = (b.innerText || '').toLowerCase();
-              return txt.includes('swap') || txt.includes('start') || txt.includes('generate');
-            });
-
-            if (!startBtn) return 'NO_BUTTON';
-            startBtn.click();
-            return 'STARTED';
-          })();
-        """;
-
-        final dynamic stepResult = await _webController!.evaluateJavascript(source: injectUploadAndClickJs);
-
-        if (stepResult != 'STARTED') {
-          setState(() {
-            _targets[i].status = ItemStatus.error;
-            _statusLog = 'Lỗi giao diện web ($stepResult) ở ảnh ${i + 1}';
-          });
-          continue;
+          }
+          if (targetInput && faceInput) break;
+          await sleep(500);
         }
 
-        setState(() => _statusLog = 'AI đang tạo ảnh ${i + 1} (chờ tối đa 45s)...');
+        if (!targetInput || !faceInput) {
+          return JSON.stringify({ ok: false, code: 'NO_INPUTS', message: 'Không tìm thấy ô chọn ảnh trên trang web' });
+        }
 
-        String? resultImgUrl;
-        for (int sec = 0; sec < 45; sec++) {
-          await Future.delayed(const Duration(seconds: 1));
-          final dynamic urlFound = await _webController!.evaluateJavascript(source: """
-            (function() {
-              const imgs = Array.from(document.querySelectorAll('img'));
-              for (let img of imgs) {
-                const src = img.src || '';
-                if ((src.startsWith('blob:') || src.includes('result') || src.includes('output') || src.includes('swap')) 
-                    && img.naturalWidth > 200) {
-                  return src;
-                }
-              }
-              return null;
-            })();
-          """);
+        // Đóng thông báo Swal cũ (nếu có) trước khi chạy ảnh mới
+        const oldSwalBtn = document.querySelector('.swal2-container .swal2-confirm');
+        if (oldSwalBtn && isVisible(oldSwalBtn)) {
+          oldSwalBtn.click();
+          await sleep(250);
+        }
 
-          if (urlFound != null && urlFound.toString().startsWith('http')) {
-            resultImgUrl = urlFound.toString();
+        const prevUrl = getResultUrl();
+
+        // 2. Xóa ảnh gốc (Original image) cũ nếu đang có
+        const clearSourceBtn = document.querySelector('#sourceImage .badge-danger');
+        if (clearSourceBtn && isVisible(clearSourceBtn)) {
+          clearSourceBtn.click();
+          await sleep(250);
+        }
+
+        // Nạp ảnh mục tiêu (Original image -> #sourceImage)
+        const targetFile = base64ToFile(targetB64, targetName, targetMime);
+        setFileInput(targetInput, targetFile);
+
+        // Chờ preview ảnh mục tiêu (#source-Image) hiển thị (tối đa 8s)
+        let targetReady = false;
+        for (let k = 0; k < 32; k++) {
+          if (document.getElementById('source-Image')) {
+            targetReady = true;
             break;
+          }
+          await sleep(250);
+        }
+        if (!targetReady) {
+          return JSON.stringify({ ok: false, code: 'TARGET_PREVIEW_TIMEOUT', message: 'Web không nhận ảnh mục tiêu' });
+        }
+
+        // 3. Nạp ảnh khuôn mặt (#faceImage) nếu chưa có hoặc cần nạp lại
+        if (forceUploadSource || !document.getElementById('face-Image')) {
+          const clearFaceBtn = document.querySelector('#faceImage .badge-danger');
+          if (clearFaceBtn && isVisible(clearFaceBtn)) {
+            clearFaceBtn.click();
+            await sleep(250);
+          }
+          const faceFile = base64ToFile(sourceB64, sourceName, sourceMime);
+          setFileInput(faceInput, faceFile);
+
+          let faceReady = false;
+          for (let k = 0; k < 32; k++) {
+            if (document.getElementById('face-Image')) {
+              faceReady = true;
+              break;
+            }
+            await sleep(250);
+          }
+          if (!faceReady) {
+            return JSON.stringify({ ok: false, code: 'FACE_PREVIEW_TIMEOUT', message: 'Web không nhận ảnh khuôn mặt gốc' });
           }
         }
 
+        // 4. Tích ô xác nhận điều khoản bắt buộc (#tooltip-container .safe-notice-checkbox)
+        for (let k = 0; k < 10; k++) {
+          const boxes = document.querySelectorAll('#tooltip-container input.safe-notice-checkbox');
+          if (boxes.length > 0) {
+            if (!boxes[0].checked) {
+              boxes[0].click();
+              await sleep(150);
+            }
+            if (boxes.length > 1 && !boxes[1].checked) {
+              boxes[1].click();
+              await sleep(150);
+            }
+            break;
+          }
+          await sleep(200);
+        }
+
+        // 5. Chờ nút Start face swapping sẵn sàng và bấm
+        let startBtn = null;
+        for (let k = 0; k < 20; k++) {
+          startBtn = findStartBtn();
+          if (startBtn && !startBtn.disabled && !startBtn.classList.contains('is-disabled')) {
+            break;
+          }
+          await sleep(250);
+        }
+
+        if (!startBtn) {
+          return JSON.stringify({ ok: false, code: 'NO_BUTTON', message: 'Không tìm thấy nút Start face swapping' });
+        }
+        if (startBtn.disabled || startBtn.classList.contains('is-disabled')) {
+          return JSON.stringify({ ok: false, code: 'BUTTON_DISABLED', message: 'Nút Start đang bị khóa' });
+        }
+
+        startBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+        await sleep(150);
+        startBtn.click();
+
+        return JSON.stringify({ ok: true, prevUrl: prevUrl });
+      } catch (err) {
+        return JSON.stringify({ ok: false, code: 'JS_ERROR', message: String(err) });
+      }
+    """;
+
+    final CallAsyncJavaScriptResult? res =
+        await _webController!.callAsyncJavaScript(
+      functionBody: jsBody,
+      arguments: {
+        'targetB64': targetB64,
+        'targetName': targetName,
+        'targetMime': targetMime,
+        'sourceB64': sourceB64,
+        'sourceName': sourceName,
+        'sourceMime': sourceMime,
+        'forceUploadSource': forceUploadSource,
+      },
+    );
+
+    if (res == null) {
+      return {'ok': false, 'code': 'NULL_RESULT', 'message': 'WebView không phản hồi'};
+    }
+    if (res.error != null) {
+      return {'ok': false, 'code': 'BRIDGE_ERROR', 'message': res.error!};
+    }
+    if (res.value is String) {
+      try {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) return decoded;
+      } catch (_) {}
+    }
+    return {
+      'ok': false,
+      'code': 'UNEXPECTED',
+      'message': 'Phản hồi lạ: ${res.value}',
+    };
+  }
+
+  Future<Map<String, dynamic>> _pollSwapStatus(String prevUrl) async {
+    final String safePrevUrl = jsonEncode(prevUrl);
+    final dynamic raw = await _webController!.evaluateJavascript(source: """
+      (function() {
+        const prevUrl = $safePrevUrl;
+        function isVisible(el) {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== 'none' && st.visibility !== 'hidden';
+        }
+
+        // 1. Kiểm tra popup SweetAlert2 (Hết lượt / Quá tải / Lỗi)
+        const swalPopup = document.querySelector('.swal2-container .swal2-popup');
+        if (isVisible(swalPopup)) {
+          const title = (swalPopup.querySelector('.swal2-title')?.innerText || '').trim();
+          const html = (swalPopup.querySelector('.swal2-html-container')?.innerText || '').trim();
+          const combined = (title + (html ? ' - ' + html : '')).trim();
+          const lower = combined.toLowerCase();
+          if (lower.includes('daily limit') || lower.includes('free quota') || lower.includes('sign in') || lower.includes('login')) {
+            return JSON.stringify({ status: 'LIMIT', message: combined });
+          }
+          if (lower.includes('overloaded')) {
+            return JSON.stringify({ status: 'OVERLOADED', message: combined });
+          }
+          return JSON.stringify({ status: 'SWAL', message: combined });
+        }
+
+        // 2. Kiểm tra thông báo lỗi nổi của ElementPlus
+        const errToast = document.querySelector('.el-message--error .el-message__content');
+        if (errToast && isVisible(errToast.closest('.el-message'))) {
+          const msg = (errToast.innerText || '').trim();
+          if (msg) return JSON.stringify({ status: 'ERROR', message: msg });
+        }
+
+        // 3. Kiểm tra ảnh kết quả trong .result-wrapper
+        const wrapper = document.querySelector('.result-wrapper');
+        const wrapperVisible = isVisible(wrapper);
+        if (wrapperVisible) {
+          let foundUrl = '';
+          const link = wrapper.querySelector('a[href*="imgurl="]');
+          if (link) {
+            try {
+              const u = new URL(link.href);
+              const imgUrl = u.searchParams.get('imgurl');
+              if (imgUrl && imgUrl.startsWith('http')) foundUrl = imgUrl;
+            } catch (_) {}
+          }
+          if (!foundUrl) {
+            const imgs = wrapper.querySelectorAll('.el-image img');
+            for (const img of imgs) {
+              const elImg = img.closest('.el-image');
+              if (elImg && !isVisible(elImg)) continue;
+              const src = img.src || '';
+              if (src.startsWith('http') && !src.includes('face_b0736509')) {
+                foundUrl = src;
+                break;
+              }
+            }
+          }
+          if (foundUrl) {
+            return JSON.stringify({
+              status: 'RESULT_VISIBLE',
+              url: foundUrl,
+              isNew: foundUrl !== prevUrl
+            });
+          }
+        }
+
+        // 4. Đọc tiến độ Uploading / Queue / Swapping
+        let progress = '';
+        const progressEl = document.querySelector('#faceswap p.text-center');
+        if (progressEl && progressEl.offsetParent !== null) {
+          progress = (progressEl.innerText || '').replace(/\\s+/g, ' ').trim();
+        }
+        return JSON.stringify({
+          status: 'RUNNING',
+          wrapperVisible: wrapperVisible,
+          progress: progress
+        });
+      })();
+    """);
+
+    if (raw is String) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) return decoded;
+      } catch (_) {}
+    }
+    return {'status': 'RUNNING', 'progress': ''};
+  }
+
+  Future<void> _startBatchAutomation() async {
+    if (_sourceFace == null ||
+        _targets.isEmpty ||
+        _webController == null ||
+        _isRunning) {
+      return;
+    }
+
+    // Nếu tất cả ảnh đã xong thì reset để chạy lại từ đầu; ngược lại chỉ chạy các ảnh chưa xong/lỗi
+    final bool allDone = _targets.every((item) => item.status == ItemStatus.done);
+    if (allDone) {
+      setState(() {
+        for (final item in _targets) {
+          item.status = ItemStatus.waiting;
+          item.resultBytes = null;
+          item.errorMessage = null;
+        }
+        _completedCount = 0;
+      });
+    } else {
+      setState(() {
+        for (final item in _targets) {
+          if (item.status == ItemStatus.error || item.status == ItemStatus.processing) {
+            item.status = ItemStatus.waiting;
+            item.errorMessage = null;
+          }
+        }
+        _completedCount =
+            _targets.where((item) => item.status == ItemStatus.done).length;
+      });
+    }
+
+    setState(() {
+      _isRunning = true;
+      _statusLog = 'Đang chuẩn bị ảnh khuôn mặt gốc...';
+    });
+
+    final Uint8List sourceBytes = await _sourceFace!.readAsBytes();
+    final _ImageFormat sourceFmt = _detectImageFormat(sourceBytes);
+    final String sourceBase64 = base64Encode(sourceBytes);
+
+    bool needPageReload = true;
+    bool needSourceUpload = true;
+    bool hitDailyLimit = false;
+
+    for (int i = 0; i < _targets.length; i++) {
+      if (!mounted || !_isRunning) break;
+      if (_targets[i].status == ItemStatus.done) continue;
+
+      setState(() {
+        _targets[i].status = ItemStatus.processing;
+        _targets[i].errorMessage = null;
+        _statusLog = needPageReload
+            ? 'Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${_targets.length}...'
+            : 'Đang chuẩn bị ảnh ${i + 1}/${_targets.length}...';
+      });
+
+      try {
+        if (needPageReload) {
+          await _loadFreshPage();
+          if (!mounted || !_isRunning) break;
+          needPageReload = false;
+          needSourceUpload = true;
+        }
+
+        final Uint8List targetBytes = await _targets[i].file.readAsBytes();
+        final _ImageFormat targetFmt = _detectImageFormat(targetBytes);
+        final String targetBase64 = base64Encode(targetBytes);
+
+        setState(() => _statusLog = 'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
+
+        final Map<String, dynamic> startRes = await _injectAndStartSwap(
+          targetB64: targetBase64,
+          targetName: 'target_$i.${targetFmt.ext}',
+          targetMime: targetFmt.mime,
+          sourceB64: sourceBase64,
+          sourceName: 'source.${sourceFmt.ext}',
+          sourceMime: sourceFmt.mime,
+          forceUploadSource: needSourceUpload,
+        );
+
+        if (!mounted || !_isRunning) break;
+
+        if (startRes['ok'] != true) {
+          final String errMsg =
+              '${startRes['code'] ?? 'ERR'}: ${startRes['message'] ?? 'Không rõ lỗi'}';
+          setState(() {
+            _targets[i].status = ItemStatus.error;
+            _targets[i].errorMessage = errMsg;
+            _statusLog = 'Lỗi ở ảnh ${i + 1}: $errMsg';
+          });
+          needPageReload = true;
+          continue;
+        }
+
+        needSourceUpload = false;
+        final String prevUrl = (startRes['prevUrl'] ?? '').toString();
+
+        setState(() => _statusLog = 'AI đang xử lý ảnh ${i + 1}/${_targets.length}...');
+
+        String? resultImgUrl;
+        String? pollError;
+        bool sawTransition = prevUrl.isEmpty;
+
+        for (int sec = 0; sec < 90; sec++) {
+          await Future.delayed(const Duration(seconds: 1));
+          if (!mounted || !_isRunning) break;
+
+          final Map<String, dynamic> poll = await _pollSwapStatus(prevUrl);
+          final String status = (poll['status'] ?? 'RUNNING').toString();
+
+          if (status == 'LIMIT') {
+            pollError =
+                'Hết lượt miễn phí hôm nay! Chạm biểu tượng Web ở góc trên để đăng nhập rồi chạy tiếp.';
+            hitDailyLimit = true;
+            break;
+          } else if (status == 'OVERLOADED') {
+            pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
+            needPageReload = true;
+            break;
+          } else if (status == 'SWAL' || status == 'ERROR') {
+            pollError = (poll['message'] ?? 'Lỗi từ trang web').toString();
+            needPageReload = true;
+            break;
+          } else if (status == 'RESULT_VISIBLE') {
+            final String foundUrl = (poll['url'] ?? '').toString();
+            final bool isNew = poll['isNew'] == true;
+            if (foundUrl.isNotEmpty && (isNew || sawTransition)) {
+              resultImgUrl = foundUrl;
+              break;
+            }
+          } else {
+            if (poll['wrapperVisible'] == false) {
+              sawTransition = true;
+            }
+            final String progress = (poll['progress'] ?? '').toString();
+            if (progress.isNotEmpty && mounted) {
+              setState(() =>
+                  _statusLog = 'Ảnh ${i + 1}/${_targets.length}: $progress');
+            }
+          }
+        }
+
+        if (!mounted || !_isRunning) break;
+
+        if (hitDailyLimit) {
+          setState(() {
+            _targets[i].status = ItemStatus.error;
+            _targets[i].errorMessage = pollError;
+            _statusLog = pollError!;
+          });
+          break;
+        }
+
         if (resultImgUrl != null) {
-          final response = await http.get(Uri.parse(resultImgUrl));
-          if (response.statusCode == 200) {
+          setState(() => _statusLog = 'Đang tải & lưu ảnh ${i + 1}/${_targets.length}...');
+          final response = await http.get(
+            Uri.parse(resultImgUrl),
+            headers: const {
+              'Referer': _targetUrl,
+              'User-Agent': _mobileUserAgent,
+            },
+          ).timeout(const Duration(seconds: 30));
+
+          if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
             await _saveImageToGallery(response.bodyBytes, i + 1);
             setState(() {
               _targets[i].resultBytes = response.bodyBytes;
               _targets[i].status = ItemStatus.done;
-              _completedCount++;
-              _statusLog = 'Đã lưu ảnh ${i + 1} vào Pictures/AIFaceSwap_Auto!';
+              _completedCount = _targets
+                  .where((item) => item.status == ItemStatus.done)
+                  .length;
+              _statusLog =
+                  'Đã lưu ảnh ${i + 1}/${_targets.length} vào Pictures/AIFaceSwap_Auto!';
             });
           } else {
-            setState(() => _targets[i].status = ItemStatus.error);
+            setState(() {
+              _targets[i].status = ItemStatus.error;
+              _targets[i].errorMessage =
+                  'Tải ảnh kết quả thất bại (HTTP ${response.statusCode})';
+              _statusLog = _targets[i].errorMessage!;
+            });
           }
         } else {
+          final String err =
+              pollError ?? 'Quá thời gian chờ (90s) ở ảnh ${i + 1}';
           setState(() {
             _targets[i].status = ItemStatus.error;
-            _statusLog = 'Quá thời gian hoặc hết lượt miễn phí ở ảnh ${i + 1}';
+            _targets[i].errorMessage = err;
+            _statusLog = err;
           });
+          needPageReload = true;
         }
       } catch (e) {
-        setState(() => _targets[i].status = ItemStatus.error);
+        if (!mounted) break;
+        setState(() {
+          _targets[i].status = ItemStatus.error;
+          _targets[i].errorMessage = 'Lỗi ngoại lệ: $e';
+          _statusLog = 'Lỗi ở ảnh ${i + 1}: $e';
+        });
+        needPageReload = true;
       }
     }
 
-    setState(() {
-      _isRunning = false;
-      _statusLog = 'Hoàn tất $_completedCount/${_targets.length} ảnh';
-    });
+    if (mounted) {
+      setState(() {
+        _isRunning = false;
+        if (!hitDailyLimit) {
+          _statusLog = 'Hoàn tất $_completedCount/${_targets.length} ảnh';
+        }
+      });
+    }
+  }
+
+  void _showItemDialog(BatchItem item, int index) {
+    if (item.resultBytes != null) {
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => Dialog(
+          backgroundColor: const Color(0xFF1A1D24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text('Ảnh kết quả #${index + 1}',
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: InteractiveViewer(
+                  child: Image.memory(item.resultBytes!, fit: BoxFit.contain),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+          ),
+        ),
+      );
+    } else if (item.errorMessage != null) {
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1A1D24),
+          title: Text('Chi tiết lỗi ảnh #${index + 1}'),
+          content: Text(item.errorMessage!),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Đóng'),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    final int remaining =
+        _targets.where((item) => item.status != ItemStatus.done).length;
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('FaceSwap Auto 20', style: TextStyle(fontWeight: FontWeight.bold)),
+        title: const Text('FaceSwap Auto 20',
+            style: TextStyle(fontWeight: FontWeight.bold)),
         backgroundColor: Colors.transparent,
         elevation: 0,
         actions: [
           IconButton(
             icon: Icon(_showWebDebug ? Icons.visibility_off : Icons.web),
-            tooltip: 'Xem trang web chạy ngầm',
+            tooltip: _showWebDebug
+                ? 'Quay lại giao diện chính'
+                : 'Mở trang web (đăng nhập / xem tiến trình)',
             onPressed: () => setState(() => _showWebDebug = !_showWebDebug),
           ),
         ],
@@ -244,17 +800,58 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
             child: IgnorePointer(
               ignoring: !_showWebDebug,
               child: InAppWebView(
-                initialUrlRequest: URLRequest(url: WebUri('https://aifaceswap.io/')),
+                initialUrlRequest: URLRequest(url: WebUri(_targetUrl)),
                 initialSettings: InAppWebViewSettings(
                   javaScriptEnabled: true,
                   domStorageEnabled: true,
-                  userAgent:
-                      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+                  thirdPartyCookiesEnabled: true,
+                  userAgent: _mobileUserAgent,
                 ),
                 onWebViewCreated: (controller) => _webController = controller,
+                onLoadStop: (controller, url) {
+                  if (_pageLoadCompleter != null &&
+                      !_pageLoadCompleter!.isCompleted) {
+                    _pageLoadCompleter!.complete();
+                  }
+                },
+                onReceivedError: (controller, request, error) {
+                  if (request.isForMainFrame == true &&
+                      _pageLoadCompleter != null &&
+                      !_pageLoadCompleter!.isCompleted) {
+                    _pageLoadCompleter!.complete();
+                  }
+                },
               ),
             ),
           ),
+          if (_showWebDebug)
+            Positioned(
+              left: 12,
+              right: 12,
+              bottom: 12,
+              child: Material(
+                color: Colors.black87,
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'Chế độ WebView (có thể đăng nhập tài khoản tại đây)',
+                          style: TextStyle(fontSize: 12, color: Colors.white70),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => _showWebDebug = false),
+                        child: const Text('Quay lại'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           if (!_showWebDebug)
             Container(
               color: const Color(0xFF0F1115),
@@ -275,20 +872,28 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                           ? const Column(
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
-                                Icon(Icons.face, size: 36, color: Color(0xFF6C5CE7)),
+                                Icon(Icons.face,
+                                    size: 36, color: Color(0xFF6C5CE7)),
                                 SizedBox(height: 8),
-                                Text('1. Chọn ảnh khuôn mặt gốc', style: TextStyle(fontWeight: FontWeight.w600)),
+                                Text('1. Chọn ảnh khuôn mặt gốc',
+                                    style:
+                                        TextStyle(fontWeight: FontWeight.w600)),
                               ],
                             )
                           : Row(
                               children: [
                                 ClipRRect(
-                                  borderRadius: const BorderRadius.horizontal(left: Radius.circular(16)),
-                                  child: Image.file(_sourceFace!, width: 120, height: 120, fit: BoxFit.cover),
+                                  borderRadius: const BorderRadius.horizontal(
+                                      left: Radius.circular(16)),
+                                  child: Image.file(_sourceFace!,
+                                      width: 120,
+                                      height: 120,
+                                      fit: BoxFit.cover),
                                 ),
                                 const SizedBox(width: 16),
                                 const Expanded(
-                                  child: Text('Đã chọn khuôn mặt gốc\n(Chạm để đổi ảnh)',
+                                  child: Text(
+                                      'Đã chọn khuôn mặt gốc\n(Chạm để đổi ảnh)',
                                       style: TextStyle(color: Colors.white70)),
                                 ),
                               ],
@@ -317,11 +922,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                               borderRadius: BorderRadius.circular(16),
                             ),
                             child: const Center(
-                              child: Text('Chưa chọn ảnh nào', style: TextStyle(color: Colors.white38)),
+                              child: Text('Chưa chọn ảnh nào',
+                                  style: TextStyle(color: Colors.white38)),
                             ),
                           )
                         : GridView.builder(
-                            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
                               crossAxisCount: 4,
                               crossAxisSpacing: 8,
                               mainAxisSpacing: 8,
@@ -329,19 +936,27 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                             itemCount: _targets.length,
                             itemBuilder: (context, index) {
                               final item = _targets[index];
-                              return ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    item.resultBytes != null
-                                        ? Image.memory(item.resultBytes!, fit: BoxFit.cover)
-                                        : Image.file(item.file, fit: BoxFit.cover),
-                                    Container(
-                                      color: Colors.black38,
-                                      child: Center(child: _statusIcon(item.status)),
-                                    ),
-                                  ],
+                              return GestureDetector(
+                                onTap: () => _showItemDialog(item, index),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      item.resultBytes != null
+                                          ? Image.memory(item.resultBytes!,
+                                              fit: BoxFit.cover)
+                                          : Image.file(item.file,
+                                              fit: BoxFit.cover),
+                                      Container(
+                                        color: item.status == ItemStatus.done
+                                            ? Colors.black12
+                                            : Colors.black38,
+                                        child: Center(
+                                            child: _statusIcon(item.status)),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               );
                             },
@@ -351,6 +966,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                   Text(
                     _statusLog,
                     textAlign: TextAlign.center,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(color: Colors.white70, fontSize: 13),
                   ),
                   const SizedBox(height: 10),
@@ -360,21 +977,32 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
                       onPressed: (_sourceFace != null && _targets.isNotEmpty)
                           ? () {
                               if (_isRunning) {
-                                setState(() => _isRunning = false);
+                                setState(() {
+                                  _isRunning = false;
+                                  _statusLog = 'Đang dừng...';
+                                });
                               } else {
                                 _startBatchAutomation();
                               }
                             }
                           : null,
                       style: ElevatedButton.styleFrom(
-                        backgroundColor: _isRunning ? Colors.redAccent : const Color(0xFF6C5CE7),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        backgroundColor: _isRunning
+                            ? Colors.redAccent
+                            : const Color(0xFF6C5CE7),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14)),
                       ),
                       child: Text(
                         _isRunning
                             ? 'Dừng lại ($_completedCount/${_targets.length})'
-                            : 'Chạy tự động ${_targets.length} ảnh',
-                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
+                            : (_completedCount > 0 && remaining > 0)
+                                ? 'Chạy tiếp $remaining ảnh còn lại'
+                                : 'Chạy tự động ${_targets.length} ảnh',
+                        style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.white),
                       ),
                     ),
                   ),
@@ -394,12 +1022,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen> {
         return const SizedBox(
           width: 22,
           height: 22,
-          child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+          child:
+              CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
         );
       case ItemStatus.done:
-        return const Icon(Icons.check_circle, color: Colors.greenAccent, size: 26);
+        return const Icon(Icons.check_circle,
+            color: Colors.greenAccent, size: 26);
       case ItemStatus.error:
-        return const Icon(Icons.error_outline, color: Colors.redAccent, size: 26);
+        return const Icon(Icons.error_outline,
+            color: Colors.redAccent, size: 26);
     }
   }
 }
