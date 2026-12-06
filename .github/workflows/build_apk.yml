@@ -34,7 +34,6 @@ jobs:
             flutter_inappwebview: ^6.0.0
             image_picker: ^1.0.7
             http: ^1.2.0
-            gal: ^2.3.0
           flutter:
             uses-material-design: true
           EOF
@@ -43,7 +42,7 @@ jobs:
           python3 -c '
           p = "android/app/src/main/AndroidManifest.xml"
           s = open(p).read()
-          perms = "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\"/>\n    <application"
+          perms = "<uses-permission android:name=\"android.permission.INTERNET\"/>\n    <uses-permission android:name=\"android.permission.READ_MEDIA_IMAGES\"/>\n    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\"/>\n    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\"/>\n    <application"
           open(p, "w").write(s.replace("<application", perms, 1))
           '
       - name: Get dependencies
