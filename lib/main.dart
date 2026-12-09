@@ -2725,13 +2725,20 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
   void _showItemDialog(BatchItem item, int index) {
     if (item.resultBytes != null) {
+      final List<int> doneIndices = [
+        for (int idx = 0; idx < _targets.length; idx++)
+          if (_targets[idx].resultBytes != null) idx,
+      ];
+      final int initialPos = doneIndices.indexOf(index);
+      if (doneIndices.isEmpty || initialPos < 0) return;
       showDialog<void>(
         context: context,
         builder: (_) => _ResultPreviewDialog(
-          item: item,
-          index: index,
-          onDownload: () => _downloadSingleImage(item, index),
-          onShare: () => _shareBatchItem(item, index),
+          targets: _targets,
+          doneIndices: doneIndices,
+          initialPos: initialPos,
+          onDownload: (it, origIdx) => _downloadSingleImage(it, origIdx),
+          onShare: (it, origIdx) => _shareBatchItem(it, origIdx),
         ),
       );
     } else if (item.errorMessage != null) {
@@ -2752,136 +2759,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     }
   }
 
-  void _showGalleryDialog(GalleryEntry entry, int index) {
+  void _showGalleryDialog(List<GalleryEntry> entries, int initialIndex) {
+    if (entries.isEmpty ||
+        initialIndex < 0 ||
+        initialIndex >= entries.length) {
+      return;
+    }
     showDialog<void>(
       context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: const Color(0xFF1A1D24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          entry.name.isNotEmpty
-                              ? entry.name
-                              : 'Bộ sưu tập #${index + 1}',
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.bold),
-                        ),
-                        if (entry.folder.isNotEmpty)
-                          Text(
-                            'Thư mục: ${entry.folder}',
-                            style: const TextStyle(
-                                color: Colors.white54, fontSize: 11),
-                          ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.of(ctx).pop(),
-                  ),
-                ],
-              ),
-            ),
-            Flexible(
-              child: FutureBuilder<Uint8List?>(
-                future: _readGalleryImageBytes(entry.uri),
-                builder: (context, snapshot) {
-                  if (snapshot.connectionState == ConnectionState.waiting) {
-                    return const SizedBox(
-                      height: 220,
-                      child: Center(child: CircularProgressIndicator()),
-                    );
-                  }
-                  final bytes = snapshot.data;
-                  if (bytes == null || bytes.isEmpty) {
-                    return const SizedBox(
-                      height: 160,
-                      child: Center(
-                        child: Text(
-                          'Ảnh đã bị dời đi hoặc xóa khỏi thư mục',
-                          style: TextStyle(color: Colors.white54),
-                        ),
-                      ),
-                    );
-                  }
-                  return InteractiveViewer(
-                    child: Image.memory(bytes, fit: BoxFit.contain),
-                  );
-                },
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: SizedBox(
-                      height: 44,
-                      child: ElevatedButton.icon(
-                        onPressed: () => _shareUris([entry.uri]),
-                        icon: const Icon(Icons.share, color: Colors.white),
-                        label: const Text(
-                          'Chia sẻ',
-                          style: TextStyle(
-                              color: Colors.white, fontWeight: FontWeight.w600),
-                        ),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: const Color(0xFF6C5CE7),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  SizedBox(
-                    height: 44,
-                    child: OutlinedButton(
-                      onPressed: () => _downloadGalleryEntry(entry, index),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white24),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: const Icon(Icons.download),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  SizedBox(
-                    height: 44,
-                    child: OutlinedButton(
-                      onPressed: () async {
-                        Navigator.of(ctx).pop();
-                        await _deleteGalleryEntry(entry);
-                      },
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.redAccent,
-                        side: const BorderSide(color: Colors.redAccent),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: const Icon(Icons.delete_outline),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
+      builder: (_) => _GalleryPreviewDialog(
+        entries: entries,
+        initialIndex: initialIndex,
+        onReadBytes: _readGalleryImageBytes,
+        onShare: (entry) => _shareUris([entry.uri]),
+        onDownload: (entry, idx) => _downloadGalleryEntry(entry, idx),
+        onDelete: _deleteGalleryEntry,
       ),
     );
   }
@@ -3145,7 +3037,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                                 }
                               });
                             } else {
-                              _showGalleryDialog(entry, index);
+                              _showGalleryDialog(visibleEntries, index);
                             }
                           },
                           child: Container(
@@ -5204,15 +5096,80 @@ class _BeforeAfterCompareViewState extends State<_BeforeAfterCompareView> {
   }
 }
 
+class _ZoomableImagePage extends StatefulWidget {
+  final Uint8List bytes;
+  const _ZoomableImagePage({required this.bytes});
+
+  @override
+  State<_ZoomableImagePage> createState() => _ZoomableImagePageState();
+}
+
+class _ZoomableImagePageState extends State<_ZoomableImagePage> {
+  final TransformationController _transformCtrl = TransformationController();
+  bool _isZoomed = false;
+  Offset? _doubleTapLocalPos;
+
+  @override
+  void initState() {
+    super.initState();
+    _transformCtrl.addListener(_onTransformChanged);
+  }
+
+  @override
+  void dispose() {
+    _transformCtrl.removeListener(_onTransformChanged);
+    _transformCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onTransformChanged() {
+    final bool zoomed = _transformCtrl.value.getMaxScaleOnAxis() > 1.02;
+    if (zoomed != _isZoomed && mounted) {
+      setState(() => _isZoomed = zoomed);
+    }
+  }
+
+  void _handleDoubleTap() {
+    if (_isZoomed) {
+      _transformCtrl.value = Matrix4.identity();
+    } else {
+      final pos = _doubleTapLocalPos ?? Offset.zero;
+      const double scale = 2.5;
+      _transformCtrl.value = Matrix4.identity()
+        ..translate(-pos.dx * (scale - 1), -pos.dy * (scale - 1))
+        ..scale(scale);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onDoubleTapDown: (d) => _doubleTapLocalPos = d.localPosition,
+      onDoubleTap: _handleDoubleTap,
+      child: InteractiveViewer(
+        transformationController: _transformCtrl,
+        panEnabled: _isZoomed,
+        minScale: 1.0,
+        maxScale: 4.0,
+        child: Center(
+          child: Image.memory(widget.bytes, fit: BoxFit.contain),
+        ),
+      ),
+    );
+  }
+}
+
 class _ResultPreviewDialog extends StatefulWidget {
-  final BatchItem item;
-  final int index;
-  final Future<void> Function() onDownload;
-  final Future<void> Function() onShare;
+  final List<BatchItem> targets;
+  final List<int> doneIndices;
+  final int initialPos;
+  final Future<void> Function(BatchItem item, int origIndex) onDownload;
+  final Future<void> Function(BatchItem item, int origIndex) onShare;
 
   const _ResultPreviewDialog({
-    required this.item,
-    required this.index,
+    required this.targets,
+    required this.doneIndices,
+    required this.initialPos,
     required this.onDownload,
     required this.onShare,
   });
@@ -5222,29 +5179,99 @@ class _ResultPreviewDialog extends StatefulWidget {
 }
 
 class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
+  late final PageController _pageController;
+  late int _currentPos;
   bool _compareMode = false;
   bool _downloading = false;
   bool _sharing = false;
 
   @override
+  void initState() {
+    super.initState();
+    _currentPos = widget.initialPos.clamp(0, widget.doneIndices.length - 1);
+    _pageController = PageController(initialPage: _currentPos);
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _goToPage(int pos) {
+    if (pos < 0 || pos >= widget.doneIndices.length) return;
+    _pageController.animateToPage(
+      pos,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final resultBytes = widget.item.resultBytes!;
+    final int currentOrigIndex = widget.doneIndices[_currentPos];
+    final BatchItem currentItem = widget.targets[currentOrigIndex];
+    final bool hasMultiple = widget.doneIndices.length > 1;
+
     return Dialog(
       backgroundColor: const Color(0xFF1A1D24),
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
+            padding: const EdgeInsets.fromLTRB(16, 8, 6, 4),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  'Ảnh kết quả #${widget.index + 1}',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
+                Expanded(
+                  child: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          'Ảnh kết quả #${currentOrigIndex + 1}',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      if (hasMultiple) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: const Color(0x336C5CE7),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            '${_currentPos + 1}/${widget.doneIndices.length}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFFA29BFE),
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
+                if (hasMultiple) ...[
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.chevron_left),
+                    onPressed:
+                        _currentPos > 0 ? () => _goToPage(_currentPos - 1) : null,
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.chevron_right),
+                    onPressed: _currentPos < widget.doneIndices.length - 1
+                        ? () => _goToPage(_currentPos + 1)
+                        : null,
+                  ),
+                ],
                 IconButton(
+                  visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.close),
                   onPressed: () => Navigator.of(context).pop(),
                 ),
@@ -5283,14 +5310,25 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
           SizedBox(
             width: double.maxFinite,
             height: MediaQuery.of(context).size.height * 0.52,
-            child: _compareMode
-                ? _BeforeAfterCompareView(
-                    originalFile: widget.item.file,
-                    resultBytes: resultBytes,
-                  )
-                : InteractiveViewer(
-                    child: Image.memory(resultBytes, fit: BoxFit.contain),
-                  ),
+            child: PageView.builder(
+              controller: _pageController,
+              itemCount: widget.doneIndices.length,
+              physics: _compareMode
+                  ? const NeverScrollableScrollPhysics()
+                  : const BouncingScrollPhysics(),
+              onPageChanged: (pos) => setState(() => _currentPos = pos),
+              itemBuilder: (context, pos) {
+                final int origIdx = widget.doneIndices[pos];
+                final BatchItem pageItem = widget.targets[origIdx];
+                final Uint8List bytes = pageItem.resultBytes!;
+                return _compareMode
+                    ? _BeforeAfterCompareView(
+                        originalFile: pageItem.file,
+                        resultBytes: bytes,
+                      )
+                    : _ZoomableImagePage(bytes: bytes);
+              },
+            ),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
@@ -5304,7 +5342,8 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
                           ? null
                           : () async {
                               setState(() => _downloading = true);
-                              await widget.onDownload();
+                              await widget.onDownload(
+                                  currentItem, currentOrigIndex);
                               if (mounted) {
                                 setState(() => _downloading = false);
                               }
@@ -5342,7 +5381,8 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
                           ? null
                           : () async {
                               setState(() => _sharing = true);
-                              await widget.onShare();
+                              await widget.onShare(
+                                  currentItem, currentOrigIndex);
                               if (mounted) {
                                 setState(() => _sharing = false);
                               }
@@ -5366,6 +5406,290 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
                         ),
                       ),
                     ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GalleryPreviewDialog extends StatefulWidget {
+  final List<GalleryEntry> entries;
+  final int initialIndex;
+  final Future<Uint8List?> Function(String uri) onReadBytes;
+  final Future<void> Function(GalleryEntry entry) onShare;
+  final Future<void> Function(GalleryEntry entry, int index) onDownload;
+  final Future<void> Function(GalleryEntry entry) onDelete;
+
+  const _GalleryPreviewDialog({
+    required this.entries,
+    required this.initialIndex,
+    required this.onReadBytes,
+    required this.onShare,
+    required this.onDownload,
+    required this.onDelete,
+  });
+
+  @override
+  State<_GalleryPreviewDialog> createState() => _GalleryPreviewDialogState();
+}
+
+class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
+  late final PageController _pageController;
+  late List<GalleryEntry> _entries;
+  late int _currentIndex;
+  final Map<String, Uint8List?> _bytesCache = {};
+  final Set<String> _loadingUris = {};
+  bool _deleting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _entries = List<GalleryEntry>.of(widget.entries);
+    _currentIndex = widget.initialIndex.clamp(0, _entries.length - 1);
+    _pageController = PageController(initialPage: _currentIndex);
+    _ensureLoaded(_currentIndex);
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _ensureLoaded(int centerIdx) {
+    for (final idx in [centerIdx, centerIdx - 1, centerIdx + 1]) {
+      if (idx >= 0 && idx < _entries.length) {
+        _loadUri(_entries[idx].uri);
+      }
+    }
+  }
+
+  Future<void> _loadUri(String uri) async {
+    if (_bytesCache.containsKey(uri) || _loadingUris.contains(uri)) return;
+    _loadingUris.add(uri);
+    try {
+      final bytes = await widget.onReadBytes(uri);
+      if (mounted) {
+        setState(() {
+          _bytesCache[uri] = bytes;
+        });
+      }
+    } finally {
+      _loadingUris.remove(uri);
+    }
+  }
+
+  void _goToPage(int index) {
+    if (index < 0 || index >= _entries.length) return;
+    _pageController.animateToPage(
+      index,
+      duration: const Duration(milliseconds: 220),
+      curve: Curves.easeOut,
+    );
+  }
+
+  Future<void> _handleDeleteCurrent() async {
+    if (_deleting || _entries.isEmpty) return;
+    setState(() => _deleting = true);
+    final removed = _entries[_currentIndex];
+    await widget.onDelete(removed);
+    if (!mounted) return;
+    _entries.removeAt(_currentIndex);
+    _bytesCache.remove(removed.uri);
+    if (_entries.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final int nextIdx = _currentIndex.clamp(0, _entries.length - 1);
+    setState(() {
+      _deleting = false;
+      _currentIndex = nextIdx;
+    });
+    _pageController.jumpToPage(nextIdx);
+    _ensureLoaded(nextIdx);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final GalleryEntry current = _entries[_currentIndex];
+    final bool hasMultiple = _entries.length > 1;
+
+    return Dialog(
+      backgroundColor: const Color(0xFF1A1D24),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 6, 6),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              current.name.isNotEmpty
+                                  ? current.name
+                                  : 'Bộ sưu tập #${_currentIndex + 1}',
+                              overflow: TextOverflow.ellipsis,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          if (hasMultiple) ...[
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: const Color(0x336C5CE7),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                '${_currentIndex + 1}/${_entries.length}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: Color(0xFFA29BFE),
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                      if (current.folder.isNotEmpty)
+                        Text(
+                          'Thư mục: ${current.folder}',
+                          style: const TextStyle(
+                              color: Colors.white54, fontSize: 11),
+                        ),
+                    ],
+                  ),
+                ),
+                if (hasMultiple) ...[
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.chevron_left),
+                    onPressed: _currentIndex > 0
+                        ? () => _goToPage(_currentIndex - 1)
+                        : null,
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.chevron_right),
+                    onPressed: _currentIndex < _entries.length - 1
+                        ? () => _goToPage(_currentIndex + 1)
+                        : null,
+                  ),
+                ],
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            width: double.maxFinite,
+            height: MediaQuery.of(context).size.height * 0.54,
+            child: PageView.builder(
+              controller: _pageController,
+              itemCount: _entries.length,
+              physics: const BouncingScrollPhysics(),
+              onPageChanged: (idx) {
+                setState(() => _currentIndex = idx);
+                _ensureLoaded(idx);
+              },
+              itemBuilder: (context, idx) {
+                final entry = _entries[idx];
+                if (!_bytesCache.containsKey(entry.uri)) {
+                  _loadUri(entry.uri);
+                  return const Center(child: CircularProgressIndicator());
+                }
+                final bytes = _bytesCache[entry.uri];
+                if (bytes == null || bytes.isEmpty) {
+                  return const Center(
+                    child: Text(
+                      'Ảnh đã bị dời đi hoặc xóa khỏi thư mục',
+                      style: TextStyle(color: Colors.white54),
+                    ),
+                  );
+                }
+                return _ZoomableImagePage(bytes: bytes);
+              },
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 44,
+                    child: ElevatedButton.icon(
+                      onPressed: () => widget.onShare(current),
+                      icon: const Icon(Icons.share, color: Colors.white),
+                      label: const Text(
+                        'Chia sẻ',
+                        style: TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w600),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF6C5CE7),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  height: 44,
+                  child: OutlinedButton(
+                    onPressed: () => widget.onDownload(current, _currentIndex),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: const BorderSide(color: Colors.white24),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: const Icon(Icons.download),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  height: 44,
+                  child: OutlinedButton(
+                    onPressed: _deleting ? null : _handleDeleteCurrent,
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.redAccent,
+                      side: const BorderSide(color: Colors.redAccent),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: _deleting
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.redAccent,
+                            ),
+                          )
+                        : const Icon(Icons.delete_outline),
                   ),
                 ),
               ],

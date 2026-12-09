@@ -25,10 +25,13 @@ jobs:
           rm -rf test
           mv pubspec.yaml.bak pubspec.yaml
       - name: Configure Android permissions, SDK 35, App Icon & MediaStore gallery
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
         run: |
           python3 -m pip install --quiet pillow
           python3 << 'PYEOF'
-          import glob, os, re, textwrap
+          import base64, glob, os, re, subprocess, textwrap
           from PIL import Image
 
           # 1. AndroidManifest.xml
@@ -75,7 +78,31 @@ jobs:
                   '</paths>\n'
               )
 
-          # 2. app/build.gradle(.kts) -> compileSdk = 35
+          # 2. app/build.gradle(.kts) -> compileSdk = 35 & persistent release signing
+          ks_b64 = os.environ.get("ANDROID_KEYSTORE_B64", "").strip()
+          ks_pass = os.environ.get("ANDROID_KEYSTORE_PASS", "").strip()
+          ks_path = "android/app/release-keystore.p12"
+          has_release_ks = False
+          if ks_b64 and ks_pass:
+              open(ks_path, "wb").write(base64.b64decode(ks_b64))
+              subprocess.run(
+                  [
+                      "keytool",
+                      "-list",
+                      "-keystore",
+                      ks_path,
+                      "-storetype",
+                      "PKCS12",
+                      "-storepass",
+                      ks_pass,
+                  ],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              has_release_ks = True
+              print("Validated release-keystore.p12")
+
           for g in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
               if not os.path.exists(g):
                   continue
@@ -84,7 +111,41 @@ jobs:
                   gs.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 35")
                     .replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 35")
               )
+              if has_release_ks:
+                  if g.endswith(".kts"):
+                      signing_block = (
+                          '    signingConfigs {\n'
+                          '        create("release") {\n'
+                          '            storeFile = file("release-keystore.p12")\n'
+                          '            storeType = "PKCS12"\n'
+                          '            storePassword = System.getenv("ANDROID_KEYSTORE_PASS")\n'
+                          '            keyAlias = "faceswap_release"\n'
+                          '            keyPassword = System.getenv("ANDROID_KEYSTORE_PASS")\n'
+                          '        }\n'
+                          '    }\n\n'
+                          '    buildTypes {'
+                      )
+                      gs = gs.replace('signingConfigs.getByName("debug")', 'signingConfigs.getByName("release")')
+                      gs = gs.replace('signingConfigs.debug', 'signingConfigs.getByName("release")')
+                  else:
+                      signing_block = (
+                          '    signingConfigs {\n'
+                          '        release {\n'
+                          '            storeFile file("release-keystore.p12")\n'
+                          '            storeType "PKCS12"\n'
+                          '            storePassword System.getenv("ANDROID_KEYSTORE_PASS")\n'
+                          '            keyAlias "faceswap_release"\n'
+                          '            keyPassword System.getenv("ANDROID_KEYSTORE_PASS")\n'
+                          '        }\n'
+                          '    }\n\n'
+                          '    buildTypes {'
+                      )
+                      gs = re.sub(r'signingConfig\s*=?\s*signingConfigs\.debug', 'signingConfig = signingConfigs.release', gs)
+                  assert "buildTypes {" in gs, "buildTypes block not found in " + g
+                  gs = gs.replace("    buildTypes {", signing_block, 1)
+                  assert "release-keystore.p12" in gs and "signingConfigs" in gs, "Failed to inject release signingConfig in " + g
               open(g, "w", encoding="utf-8").write(gs)
+              print("Patched Gradle file:", g)
 
           # 3. Generate Android launcher icons from official website logo (assets/app_logo.png)
           logo_path = "assets/app_logo.png"
@@ -614,7 +675,11 @@ jobs:
       - name: Analyze Dart code
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - name: Build APK
-        run: flutter build apk --release
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: flutter build apk --release --build-number=${{ github.run_number }}
+      - name: Verify APK signature
+        run: keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk | grep -E "Owner:|Issuer:|Valid|SHA256:"
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
