@@ -34,6 +34,14 @@ jobs:
           import base64, glob, os, re, subprocess, textwrap
           from PIL import Image
 
+          # Locate MainActivity.kt and derive Kotlin package name early so manifest & provider stay synced
+          matches = glob.glob("android/app/src/main/kotlin/**/MainActivity.kt", recursive=True)
+          assert matches, "MainActivity.kt not found"
+          kt_path = matches[0]
+          orig_kt = open(kt_path, "r", encoding="utf-8").read()
+          pkg_line = next((line.strip() for line in orig_kt.splitlines() if line.strip().startswith("package ")), "package com.jayduy.faceswap_auto_20")
+          pkg_name = pkg_line.replace("package ", "", 1).strip()
+
           # 1. AndroidManifest.xml
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           s = open(manifest_path, "r", encoding="utf-8").read()
@@ -50,11 +58,11 @@ jobs:
           s = re.sub(r'android:label="[^"]*"', 'android:label="FaceSwap Auto 20"', s, count=1)
           if "usesCleartextTraffic" not in s:
               s = s.replace('<application', '<application\n        android:usesCleartextTraffic="true"', 1)
-          if "FileProvider" not in s and "</application>" in s:
+          if "AppFileProvider" not in s and "</application>" in s:
               provider_xml = (
                   '        <provider\n'
-                  '            android:name="androidx.core.content.FileProvider"\n'
-                  '            android:authorities="${applicationId}.fileprovider"\n'
+                  f'            android:name="{pkg_name}.AppFileProvider"\n'
+                  '            android:authorities="${applicationId}.app_fileprovider"\n'
                   '            android:exported="false"\n'
                   '            android:grantUriPermissions="true">\n'
                   '            <meta-data\n'
@@ -111,6 +119,8 @@ jobs:
                   gs.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 35")
                     .replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 35")
               )
+              gs = re.sub(r'(applicationId\s*=?\s*)"[^"]+"', r'\1"com.jayduy.faceswap.app"', gs, count=1)
+              assert '"com.jayduy.faceswap.app"' in gs, "Failed to update applicationId in " + g
               if has_release_ks:
                   if g.endswith(".kts"):
                       signing_block = (
@@ -121,6 +131,9 @@ jobs:
                           '            storePassword = System.getenv("ANDROID_KEYSTORE_PASS")\n'
                           '            keyAlias = "faceswap_release"\n'
                           '            keyPassword = System.getenv("ANDROID_KEYSTORE_PASS")\n'
+                          '            enableV1Signing = true\n'
+                          '            enableV2Signing = true\n'
+                          '            enableV3Signing = true\n'
                           '        }\n'
                           '    }\n\n'
                           '    buildTypes {'
@@ -136,6 +149,9 @@ jobs:
                           '            storePassword System.getenv("ANDROID_KEYSTORE_PASS")\n'
                           '            keyAlias "faceswap_release"\n'
                           '            keyPassword System.getenv("ANDROID_KEYSTORE_PASS")\n'
+                          '            enableV1Signing true\n'
+                          '            enableV2Signing true\n'
+                          '            enableV3Signing true\n'
                           '        }\n'
                           '    }\n\n'
                           '    buildTypes {'
@@ -205,12 +221,10 @@ jobs:
                   )
               print("Generated Android app icons from", logo_path)
 
-          # 4. MainActivity.kt -> native Android MediaStore live gallery channel
-          matches = glob.glob("android/app/src/main/kotlin/**/MainActivity.kt", recursive=True)
-          assert matches, "MainActivity.kt not found"
-          kt_path = matches[0]
-          orig_kt = open(kt_path, "r", encoding="utf-8").read()
-          pkg_line = next((line.strip() for line in orig_kt.splitlines() if line.strip().startswith("package ")), "package com.jayduy.faceswap_auto_20")
+          # 4. AppFileProvider.kt + MainActivity.kt -> native Android MediaStore live gallery channel
+          provider_kt_path = os.path.join(os.path.dirname(kt_path), "AppFileProvider.kt")
+          with open(provider_kt_path, "w", encoding="utf-8") as f:
+              f.write(pkg_line + "\n\nimport androidx.core.content.FileProvider\n\nclass AppFileProvider : FileProvider()\n")
 
           kt_code = pkg_line + """
 
@@ -435,7 +449,7 @@ jobs:
                           if (f.exists()) {
                               val contentUri = FileProvider.getUriForFile(
                                   applicationContext,
-                                  "${applicationContext.packageName}.fileprovider",
+                                  "${applicationContext.packageName}.app_fileprovider",
                                   f
                               )
                               resolved.add(contentUri)
@@ -668,7 +682,7 @@ jobs:
           lines = kt_code.splitlines()
           cleaned = lines[0] + "\n" + textwrap.dedent("\n".join(lines[1:]))
           open(kt_path, "w", encoding="utf-8").write(cleaned)
-          print("Patched:", manifest_path, kt_path)
+          print("Patched:", manifest_path, kt_path, provider_kt_path)
           PYEOF
       - name: Get dependencies
         run: flutter pub get
@@ -678,10 +692,18 @@ jobs:
         env:
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
         run: flutter build apk --release --build-number=${{ github.run_number }}
-      - name: Verify APK signature
-        run: keytool -printcert -jarfile build/app/outputs/flutter-apk/app-release.apk | grep -E "Owner:|Issuer:|Valid|SHA256:"
+      - name: Verify APK with zipalign, apksigner, and aapt2
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          BUILD_TOOLS=$(ls -d /usr/local/lib/android/sdk/build-tools/* | sort -V | tail -n 1)
+          echo "Using Android build-tools: $BUILD_TOOLS"
+          "$BUILD_TOOLS/zipalign" -c 4 "$APK"
+          "$BUILD_TOOLS/zipalign" -c -v 4 "$APK" | tail -n 5
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 30
+          cp "$APK" "build/app/outputs/flutter-apk/FaceSwapAuto20-b${{ github.run_number }}.apk"
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FaceSwapAuto20-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/FaceSwapAuto20-b${{ github.run_number }}.apk

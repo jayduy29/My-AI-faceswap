@@ -19,7 +19,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.jayduy.faceswapauto20"
+        applicationId = "com.jayduy.faceswap.app"
         minSdk = 21
         targetSdk = 34
         versionCode = 1
