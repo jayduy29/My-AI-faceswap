@@ -30,16 +30,20 @@ class AutoFaceSwapWebApp extends StatelessWidget {
 
 enum ItemStatus { waiting, processing, done, error }
 
+enum SaveFolderMode { defaultRoot, byDate, custom }
+
 class BatchItem {
   final File file;
   ItemStatus status;
   Uint8List? resultBytes;
+  String? savedUri;
   String? errorMessage;
 
   BatchItem({
     required this.file,
     this.status = ItemStatus.waiting,
     this.resultBytes,
+    this.savedUri,
     this.errorMessage,
   });
 }
@@ -53,7 +57,36 @@ class _ImageFormat {
 class GalleryEntry {
   final String uri;
   final String name;
-  const GalleryEntry({required this.uri, required this.name});
+  final String folder;
+  const GalleryEntry({
+    required this.uri,
+    required this.name,
+    this.folder = '',
+  });
+}
+
+class FacePreset {
+  final String id;
+  final String name;
+  final String path;
+
+  const FacePreset({
+    required this.id,
+    required this.name,
+    required this.path,
+  });
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'name': name,
+        'path': path,
+      };
+
+  factory FacePreset.fromMap(Map<String, dynamic> map) => FacePreset(
+        id: (map['id'] ?? '').toString(),
+        name: (map['name'] ?? '').toString(),
+        path: (map['path'] ?? '').toString(),
+      );
 }
 
 class AccountInfo {
@@ -219,16 +252,33 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   String _lastAutoCheckInUtcDate = '';
   Timer? _loginWatchTimer;
 
+  String? _appDataDir;
+  List<FacePreset> _facePresets = [];
+  String? _selectedPresetId;
+  bool _autoRetry = true;
+  bool _keepScreenOn = true;
+  bool _notifyOnDone = true;
+  SaveFolderMode _folderMode = SaveFolderMode.defaultRoot;
+  String _customFolderName = '';
+  int _runTotalCount = 0;
+  int _runProcessedCount = 0;
+  final List<int> _itemDurationMs = [];
+  bool _gallerySelectionMode = false;
+  final Set<String> _selectedGalleryUris = {};
+  String? _selectedFolderFilter;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _initGallery();
+    unawaited(_initAppData());
   }
 
   @override
   void dispose() {
     _loginWatchTimer?.cancel();
+    unawaited(_setKeepScreenOn(false));
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -248,11 +298,279 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     await _loadAppGallery();
   }
 
+  Future<void> _initAppData() async {
+    try {
+      final dir = await _galleryChannel.invokeMethod<String>('getAppDataDir');
+      if (dir == null || dir.isEmpty) return;
+      _appDataDir = dir;
+
+      String? lastPresetId;
+      final prefsFile = File('$dir/app_prefs.json');
+      if (await prefsFile.exists()) {
+        try {
+          final decoded = jsonDecode(await prefsFile.readAsString());
+          if (decoded is Map<String, dynamic>) {
+            lastPresetId = decoded['lastPresetId']?.toString();
+            final modeName = (decoded['folderMode'] ?? '').toString();
+            final SaveFolderMode loadedMode = SaveFolderMode.values.firstWhere(
+              (m) => m.name == modeName,
+              orElse: () => SaveFolderMode.defaultRoot,
+            );
+            if (mounted) {
+              setState(() {
+                if (decoded.containsKey('autoRetry')) {
+                  _autoRetry = decoded['autoRetry'] != false;
+                }
+                if (decoded.containsKey('keepScreenOn')) {
+                  _keepScreenOn = decoded['keepScreenOn'] != false;
+                }
+                if (decoded.containsKey('notifyOnDone')) {
+                  _notifyOnDone = decoded['notifyOnDone'] != false;
+                }
+                _folderMode = loadedMode;
+                _customFolderName =
+                    (decoded['customFolderName'] ?? '').toString();
+                if (decoded.containsKey('autoUseCredits')) {
+                  _autoUseCredits = decoded['autoUseCredits'] == true;
+                }
+                if (decoded.containsKey('autoDailyCheckIn')) {
+                  _autoDailyCheckIn = decoded['autoDailyCheckIn'] != false;
+                }
+                _prefsLoaded = true;
+              });
+            }
+          }
+        } catch (_) {}
+      }
+
+      await _loadFacePresets(lastPresetId: lastPresetId);
+    } catch (_) {}
+  }
+
+  Future<void> _saveLocalPrefs() async {
+    final dir = _appDataDir;
+    if (dir == null) return;
+    try {
+      final prefsFile = File('$dir/app_prefs.json');
+      await prefsFile.writeAsString(jsonEncode({
+        'autoRetry': _autoRetry,
+        'keepScreenOn': _keepScreenOn,
+        'notifyOnDone': _notifyOnDone,
+        'folderMode': _folderMode.name,
+        'customFolderName': _customFolderName,
+        'autoUseCredits': _autoUseCredits,
+        'autoDailyCheckIn': _autoDailyCheckIn,
+        'lastPresetId': _selectedPresetId ?? '',
+      }));
+    } catch (_) {}
+  }
+
+  Future<void> _loadFacePresets({String? lastPresetId}) async {
+    final dir = _appDataDir;
+    if (dir == null) return;
+    try {
+      final presetsFile = File('$dir/face_presets/presets.json');
+      if (!await presetsFile.exists()) return;
+      final decoded = jsonDecode(await presetsFile.readAsString());
+      if (decoded is! List) return;
+
+      final List<FacePreset> valid = [];
+      for (final item in decoded) {
+        if (item is Map) {
+          final p = FacePreset.fromMap(Map<String, dynamic>.from(item));
+          if (p.id.isNotEmpty &&
+              p.path.isNotEmpty &&
+              await File(p.path).exists()) {
+            valid.add(p);
+          }
+        }
+      }
+      if (valid.length != decoded.length) {
+        await presetsFile
+            .writeAsString(jsonEncode(valid.map((e) => e.toMap()).toList()));
+      }
+      if (!mounted) return;
+      setState(() {
+        _facePresets = valid;
+        if (_sourceFace == null &&
+            lastPresetId != null &&
+            lastPresetId.isNotEmpty) {
+          for (final p in valid) {
+            if (p.id == lastPresetId) {
+              _sourceFace = File(p.path);
+              _selectedPresetId = p.id;
+              break;
+            }
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _writeFacePresetsList(List<FacePreset> list) async {
+    final dir = _appDataDir;
+    if (dir == null) return;
+    final folder = Directory('$dir/face_presets');
+    if (!await folder.exists()) {
+      await folder.create(recursive: true);
+    }
+    final presetsFile = File('${folder.path}/presets.json');
+    await presetsFile
+        .writeAsString(jsonEncode(list.map((e) => e.toMap()).toList()));
+  }
+
+  Future<void> _saveCurrentFaceAsPreset() async {
+    if (_sourceFace == null || _isRunning) return;
+    final dir = _appDataDir;
+    if (dir == null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('Bộ nhớ app chưa sẵn sàng')),
+        );
+      return;
+    }
+    final String? name = await showDialog<String>(
+      context: context,
+      builder: (_) => _PresetNameDialog(
+        initialName: 'Mẫu #${_facePresets.length + 1}',
+      ),
+    );
+    if (name == null || !mounted) return;
+    final cleanName =
+        name.trim().isEmpty ? 'Mẫu #${_facePresets.length + 1}' : name.trim();
+
+    try {
+      final bytes = await _sourceFace!.readAsBytes();
+      final fmt = _detectImageFormat(bytes);
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final folder = Directory('$dir/face_presets');
+      if (!await folder.exists()) {
+        await folder.create(recursive: true);
+      }
+      final outFile = File('${folder.path}/preset_$ts.${fmt.ext}');
+      await outFile.writeAsBytes(bytes);
+
+      final preset = FacePreset(
+        id: 'preset_$ts',
+        name: cleanName,
+        path: outFile.path,
+      );
+      final next = [preset, ..._facePresets];
+      await _writeFacePresetsList(next);
+      if (!mounted) return;
+      setState(() {
+        _facePresets = next;
+        _sourceFace = outFile;
+        _selectedPresetId = preset.id;
+      });
+      unawaited(_saveLocalPrefs());
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Đã lưu khuôn mặt mẫu "$cleanName"'),
+            duration: const Duration(seconds: 2),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Không thể lưu mẫu: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+    }
+  }
+
+  Future<void> _deleteFacePreset(FacePreset preset) async {
+    try {
+      final f = File(preset.path);
+      if (await f.exists()) {
+        await f.delete();
+      }
+    } catch (_) {}
+    final next = _facePresets.where((p) => p.id != preset.id).toList();
+    await _writeFacePresetsList(next);
+    if (!mounted) return;
+    setState(() {
+      _facePresets = next;
+      if (_selectedPresetId == preset.id) {
+        _selectedPresetId = null;
+      }
+    });
+    unawaited(_saveLocalPrefs());
+  }
+
+  String _sanitizeFolderName(String raw) {
+    return raw
+        .trim()
+        .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_')
+        .replaceAll(RegExp(r'\s+'), '_')
+        .replaceAll(RegExp(r'^[._]+|[._]+$'), '');
+  }
+
+  String _effectiveSaveAlbum() {
+    switch (_folderMode) {
+      case SaveFolderMode.defaultRoot:
+        return _albumName;
+      case SaveFolderMode.byDate:
+        final now = DateTime.now();
+        final y = now.year.toString();
+        final m = now.month.toString().padLeft(2, '0');
+        final d = now.day.toString().padLeft(2, '0');
+        return '$_albumName/$y-$m-$d';
+      case SaveFolderMode.custom:
+        final clean = _sanitizeFolderName(_customFolderName);
+        return clean.isEmpty ? _albumName : '$_albumName/$clean';
+    }
+  }
+
+  Future<void> _setKeepScreenOn(bool enable) async {
+    try {
+      await _galleryChannel.invokeMethod('setKeepScreenOn', {'enable': enable});
+    } catch (_) {}
+  }
+
+  Future<void> _notifyBatchDone(String title, String body) async {
+    try {
+      await _galleryChannel.invokeMethod('notifyBatchDone', {
+        'title': title,
+        'body': body,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _shareUris(List<String> uris, {String? text}) async {
+    final valid = uris.where((u) => u.isNotEmpty).toList();
+    if (valid.isEmpty) return;
+    try {
+      await _galleryChannel.invokeMethod('shareImages', {
+        'uris': valid,
+        if (text != null && text.isNotEmpty) 'text': text,
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Không thể chia sẻ ảnh: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+    }
+  }
+
   Future<void> _loadAppGallery() async {
     if (_isLoadingGallery) return;
     _isLoadingGallery = true;
     try {
-      final List<dynamic>? rawList = await _galleryChannel.invokeMethod<List<dynamic>>(
+      final List<dynamic>? rawList =
+          await _galleryChannel.invokeMethod<List<dynamic>>(
         'listGalleryImages',
         {'album': _albumName},
       );
@@ -262,8 +580,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           if (item is Map) {
             final uri = (item['uri'] ?? '').toString();
             final name = (item['name'] ?? '').toString();
+            final folder = (item['folder'] ?? '').toString();
             if (uri.isNotEmpty) {
-              next.add(GalleryEntry(uri: uri, name: name));
+              next.add(GalleryEntry(uri: uri, name: name, folder: folder));
             }
           }
         }
@@ -272,23 +591,55 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       _thumbCache.removeWhere((key, _) => !validUris.contains(key));
       _thumbLoading.removeWhere((key) => !validUris.contains(key));
       if (mounted) {
-        setState(() => _galleryEntries = next);
+        setState(() {
+          _galleryEntries = next;
+          _selectedGalleryUris.removeWhere((u) => !validUris.contains(u));
+          if (_selectedGalleryUris.isEmpty && _gallerySelectionMode) {
+            _gallerySelectionMode = false;
+          }
+          if (_selectedFolderFilter != null &&
+              !next.any((e) => e.folder == _selectedFolderFilter)) {
+            _selectedFolderFilter = null;
+          }
+        });
       }
     } catch (_) {
       // Fallback đọc trực tiếp thư mục nếu ngoài MediaStore
       try {
         final dir = Directory('/storage/emulated/0/Pictures/$_albumName');
         if (await dir.exists()) {
-          final files = dir.listSync().whereType<File>().toList()
-            ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
-          final next = files
-              .map((f) => GalleryEntry(
-                    uri: f.path,
-                    name: f.path.split(Platform.pathSeparator).last,
-                  ))
-              .toList();
+          final files = dir.listSync(recursive: true).whereType<File>().toList()
+            ..sort(
+                (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+          final rootPath = dir.path;
+          final next = files.map((f) {
+            final parentPath = f.parent.path;
+            String folder = '';
+            if (parentPath.length > rootPath.length &&
+                parentPath.startsWith(rootPath)) {
+              folder = parentPath
+                  .substring(rootPath.length + 1)
+                  .replaceAll('\\', '/');
+            }
+            return GalleryEntry(
+              uri: f.path,
+              name: f.path.split(Platform.pathSeparator).last,
+              folder: folder,
+            );
+          }).toList();
+          final validUris = next.map((e) => e.uri).toSet();
           if (mounted) {
-            setState(() => _galleryEntries = next);
+            setState(() {
+              _galleryEntries = next;
+              _selectedGalleryUris.removeWhere((u) => !validUris.contains(u));
+              if (_selectedGalleryUris.isEmpty && _gallerySelectionMode) {
+                _gallerySelectionMode = false;
+              }
+              if (_selectedFolderFilter != null &&
+                  !next.any((e) => e.folder == _selectedFolderFilter)) {
+                _selectedFolderFilter = null;
+              }
+            });
           }
         }
       } catch (_) {}
@@ -404,30 +755,36 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     return const _ImageFormat('jpg', 'image/jpeg');
   }
 
-  Future<void> _saveImageToGallery(Uint8List bytes, int index) async {
+  Future<String?> _saveImageToGallery(
+    Uint8List bytes,
+    int index, {
+    String? albumOverride,
+  }) async {
     final format = _detectImageFormat(bytes);
     final timestamp = DateTime.now().millisecondsSinceEpoch;
     final filename = 'faceswap_${timestamp}_$index.${format.ext}';
+    final album = albumOverride ?? _effectiveSaveAlbum();
 
     try {
-      await _galleryChannel.invokeMethod('saveImage', {
+      final String? uri = await _galleryChannel.invokeMethod<String>('saveImage', {
         'bytes': bytes,
         'filename': filename,
         'mimeType': format.mime,
-        'album': 'AIFaceSwap_Auto',
+        'album': album,
       });
-      return;
+      return uri;
     } catch (_) {
       // Fallback nếu chạy ngoài Android hoặc kênh native chưa sẵn sàng
     }
 
     try {
-      final dir = Directory('/storage/emulated/0/Pictures/AIFaceSwap_Auto');
+      final dir = Directory('/storage/emulated/0/Pictures/$album');
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
       final file = File('${dir.path}/$filename');
       await file.writeAsBytes(bytes);
+      return file.path;
     } catch (_) {
       final fallbackDir = Directory('/storage/emulated/0/Download');
       if (!await fallbackDir.exists()) {
@@ -435,6 +792,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       }
       final file = File('${fallbackDir.path}/$filename');
       await file.writeAsBytes(bytes);
+      return file.path;
     }
   }
 
@@ -447,28 +805,120 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       imageQuality: 88,
     );
     if (picked != null) {
-      setState(() => _sourceFace = File(picked.path));
+      setState(() {
+        _sourceFace = File(picked.path);
+        _selectedPresetId = null;
+      });
+      unawaited(_saveLocalPrefs());
     }
   }
 
-  Future<void> _pickTargets() async {
+  Future<void> _pickTargets({bool append = false}) async {
     if (_isRunning) return;
-    final List<XFile> pickedList = await _picker.pickMultiImage(
-      limit: 20,
-      maxWidth: 1600,
-      maxHeight: 1600,
-      imageQuality: 88,
-    );
-    if (pickedList.isNotEmpty) {
+    final int remainingSlots = append ? (20 - _targets.length) : 20;
+    if (remainingSlots <= 0) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(content: Text('Đã đạt tối đa 20 ảnh trong danh sách')),
+        );
+      return;
+    }
+
+    List<XFile> pickedList = [];
+    if (remainingSlots == 1) {
+      final XFile? single = await _picker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 88,
+      );
+      if (single != null) {
+        pickedList = [single];
+      }
+    } else {
+      pickedList = await _picker.pickMultiImage(
+        limit: remainingSlots,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 88,
+      );
+    }
+
+    if (pickedList.isEmpty || !mounted) return;
+    if (append) {
+      final existingPaths = _targets.map((e) => e.file.path).toSet();
+      final additions = pickedList
+          .where((x) => !existingPaths.contains(x.path))
+          .take(remainingSlots)
+          .map((x) => BatchItem(file: File(x.path)))
+          .toList();
+      if (additions.isEmpty) return;
+      setState(() {
+        _targets = [..._targets, ...additions];
+        _completedCount =
+            _targets.where((item) => item.status == ItemStatus.done).length;
+        _statusLog = 'Đã thêm ${additions.length} ảnh (${_targets.length}/20)';
+      });
+    } else {
       setState(() {
         _targets = pickedList
             .take(20)
             .map((x) => BatchItem(file: File(x.path)))
             .toList();
         _completedCount = 0;
+        _runTotalCount = 0;
+        _runProcessedCount = 0;
+        _itemDurationMs.clear();
         _statusLog = 'Đã chọn ${_targets.length} ảnh — sẵn sàng chạy';
       });
     }
+  }
+
+  void _removeTargetAt(int index) {
+    if (_isRunning || index < 0 || index >= _targets.length) return;
+    setState(() {
+      _targets.removeAt(index);
+      _completedCount =
+          _targets.where((item) => item.status == ItemStatus.done).length;
+      if (_targets.isEmpty) {
+        _runTotalCount = 0;
+        _runProcessedCount = 0;
+        _itemDurationMs.clear();
+        _statusLog = 'Sẵn sàng';
+      } else {
+        _statusLog = 'Còn ${_targets.length}/20 ảnh — sẵn sàng chạy';
+      }
+    });
+  }
+
+  void _clearAllTargets() {
+    if (_isRunning || _targets.isEmpty) return;
+    setState(() {
+      _targets = [];
+      _completedCount = 0;
+      _runTotalCount = 0;
+      _runProcessedCount = 0;
+      _itemDurationMs.clear();
+      _statusLog = 'Sẵn sàng';
+    });
+  }
+
+  String _formatEta() {
+    if (_runTotalCount <= 0) return '';
+    final int remainingInRun =
+        (_runTotalCount - _runProcessedCount).clamp(0, _runTotalCount);
+    if (remainingInRun == 0) return 'Sắp xong';
+    if (_itemDurationMs.isEmpty) return 'Đang ước tính thời gian...';
+    final int totalMs = _itemDurationMs.reduce((a, b) => a + b);
+    final int avgMs = (totalMs / _itemDurationMs.length).round();
+    final int estSec = ((avgMs * remainingInRun) / 1000).round().clamp(1, 36000);
+    if (estSec < 60) {
+      return 'Còn ~${estSec}s';
+    }
+    final int mins = estSec ~/ 60;
+    final int secs = estSec % 60;
+    return secs == 0 ? 'Còn ~${mins}p' : 'Còn ~${mins}p ${secs}s';
   }
 
   Future<void> _loadFreshPage() async {
@@ -1435,10 +1885,51 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         onToggleAutoCredits: (val) {
           setState(() => _autoUseCredits = val);
           unawaited(_saveAccountPrefs());
+          unawaited(_saveLocalPrefs());
         },
         onToggleAutoDailyCheckIn: (val) {
           setState(() => _autoDailyCheckIn = val);
           unawaited(_saveAccountPrefs());
+          unawaited(_saveLocalPrefs());
+        },
+      ),
+    );
+  }
+
+  void _showBatchSettingsSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF161920),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (_) => _BatchSettingsBottomSheet(
+        albumName: _albumName,
+        autoRetry: _autoRetry,
+        keepScreenOn: _keepScreenOn,
+        notifyOnDone: _notifyOnDone,
+        folderMode: _folderMode,
+        customFolderName: _customFolderName,
+        sanitizeFolder: _sanitizeFolderName,
+        onChanged: ({
+          required bool autoRetry,
+          required bool keepScreenOn,
+          required bool notifyOnDone,
+          required SaveFolderMode folderMode,
+          required String customFolderName,
+        }) {
+          setState(() {
+            _autoRetry = autoRetry;
+            _keepScreenOn = keepScreenOn;
+            _notifyOnDone = notifyOnDone;
+            _folderMode = folderMode;
+            _customFolderName = customFolderName;
+          });
+          if (_isRunning) {
+            unawaited(_setKeepScreenOn(keepScreenOn));
+          }
+          unawaited(_saveLocalPrefs());
         },
       ),
     );
@@ -1801,7 +2292,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     return {'status': 'RUNNING', 'progress': ''};
   }
 
-  Future<void> _startBatchAutomation() async {
+  Future<void> _startBatchAutomation({bool retryErrorsOnly = false}) async {
     if (_sourceFace == null ||
         _targets.isEmpty ||
         _webController == null ||
@@ -1809,232 +2300,371 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       return;
     }
 
-    // Nếu tất cả ảnh đã xong thì reset để chạy lại từ đầu; ngược lại chỉ chạy các ảnh chưa xong/lỗi
-    final bool allDone = _targets.every((item) => item.status == ItemStatus.done);
-    if (allDone) {
-      setState(() {
-        for (final item in _targets) {
-          item.status = ItemStatus.waiting;
-          item.resultBytes = null;
-          item.errorMessage = null;
+    final List<int> indicesToRun = [];
+    if (retryErrorsOnly) {
+      for (int i = 0; i < _targets.length; i++) {
+        if (_targets[i].status == ItemStatus.error) {
+          indicesToRun.add(i);
         }
-        _completedCount = 0;
-      });
-    } else {
+      }
+      if (indicesToRun.isEmpty) return;
       setState(() {
-        for (final item in _targets) {
-          if (item.status == ItemStatus.error || item.status == ItemStatus.processing) {
-            item.status = ItemStatus.waiting;
-            item.errorMessage = null;
-          }
+        for (final idx in indicesToRun) {
+          _targets[idx].status = ItemStatus.waiting;
+          _targets[idx].errorMessage = null;
         }
         _completedCount =
             _targets.where((item) => item.status == ItemStatus.done).length;
       });
+    } else {
+      // Nếu tất cả ảnh đã xong thì reset để chạy lại từ đầu; ngược lại chỉ chạy các ảnh chưa xong/lỗi
+      final bool allDone =
+          _targets.every((item) => item.status == ItemStatus.done);
+      if (allDone) {
+        setState(() {
+          for (final item in _targets) {
+            item.status = ItemStatus.waiting;
+            item.resultBytes = null;
+            item.savedUri = null;
+            item.errorMessage = null;
+          }
+          _completedCount = 0;
+        });
+      } else {
+        setState(() {
+          for (final item in _targets) {
+            if (item.status == ItemStatus.error ||
+                item.status == ItemStatus.processing) {
+              item.status = ItemStatus.waiting;
+              item.errorMessage = null;
+            }
+          }
+          _completedCount =
+              _targets.where((item) => item.status == ItemStatus.done).length;
+        });
+      }
+      for (int i = 0; i < _targets.length; i++) {
+        if (_targets[i].status != ItemStatus.done) {
+          indicesToRun.add(i);
+        }
+      }
     }
+
+    if (indicesToRun.isEmpty) return;
 
     setState(() {
       _isRunning = true;
       _hitNeedLogin = false;
+      _runTotalCount = indicesToRun.length;
+      _runProcessedCount = 0;
+      _itemDurationMs.clear();
       _statusLog = 'Đang chuẩn bị ảnh khuôn mặt gốc...';
     });
 
-    final Uint8List sourceBytes = await _sourceFace!.readAsBytes();
-    final _ImageFormat sourceFmt = _detectImageFormat(sourceBytes);
-    final String sourceBase64 = base64Encode(sourceBytes);
+    if (_keepScreenOn) {
+      unawaited(_setKeepScreenOn(true));
+    }
 
     bool needPageReload = true;
     bool needSourceUpload = true;
     bool hitLimitOrAuth = false;
+    bool wasCancelledByUser = false;
+    int runSucceeded = 0;
+    int runFailed = 0;
 
-    for (int i = 0; i < _targets.length; i++) {
-      if (!mounted || !_isRunning) break;
-      if (_targets[i].status == ItemStatus.done) continue;
+    try {
+      final Uint8List sourceBytes = await _sourceFace!.readAsBytes();
+      final _ImageFormat sourceFmt = _detectImageFormat(sourceBytes);
+      final String sourceBase64 = base64Encode(sourceBytes);
+      final int maxAttempts = _autoRetry ? 3 : 1;
 
-      setState(() {
-        _targets[i].status = ItemStatus.processing;
-        _targets[i].errorMessage = null;
-        _statusLog = needPageReload
-            ? 'Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${_targets.length}...'
-            : 'Đang chuẩn bị ảnh ${i + 1}/${_targets.length}...';
-      });
-
-      try {
-        if (needPageReload) {
-          await _loadFreshPage();
-          if (!mounted || !_isRunning) break;
-          needPageReload = false;
-          needSourceUpload = true;
-        }
-
-        final Uint8List targetBytes = await _targets[i].file.readAsBytes();
-        final _ImageFormat targetFmt = _detectImageFormat(targetBytes);
-        final String targetBase64 = base64Encode(targetBytes);
-
-        setState(() => _statusLog = 'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
-
-        final Map<String, dynamic> startRes = await _injectAndStartSwap(
-          targetB64: targetBase64,
-          targetName: 'target_$i.${targetFmt.ext}',
-          targetMime: targetFmt.mime,
-          sourceB64: sourceBase64,
-          sourceName: 'source.${sourceFmt.ext}',
-          sourceMime: sourceFmt.mime,
-          forceUploadSource: needSourceUpload,
-        );
-
-        if (!mounted || !_isRunning) break;
-
-        if (startRes['ok'] != true) {
-          final String errMsg =
-              '${startRes['code'] ?? 'ERR'}: ${startRes['message'] ?? 'Không rõ lỗi'}';
-          setState(() {
-            _targets[i].status = ItemStatus.error;
-            _targets[i].errorMessage = errMsg;
-            _statusLog = 'Lỗi ở ảnh ${i + 1}: $errMsg';
-          });
-          needPageReload = true;
-          continue;
-        }
-
-        needSourceUpload = false;
-        final String prevUrl = (startRes['prevUrl'] ?? '').toString();
-
-        setState(() => _statusLog = 'AI đang xử lý ảnh ${i + 1}/${_targets.length}...');
-
-        String? resultImgUrl;
-        String? pollError;
-        bool sawTransition = prevUrl.isEmpty;
-
-        for (int sec = 0; sec < 90; sec++) {
-          await Future.delayed(const Duration(seconds: 1));
-          if (!mounted || !_isRunning) break;
-
-          final Map<String, dynamic> poll = await _pollSwapStatus(
-            prevUrl,
-            autoConfirmCredits: _autoUseCredits,
-          );
-          final String status = (poll['status'] ?? 'RUNNING').toString();
-
-          if (status == 'NEED_LOGIN') {
-            pollError =
-                'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
-            hitLimitOrAuth = true;
-            if (mounted) {
-              setState(() => _hitNeedLogin = true);
-            }
-            break;
-          } else if (status == 'OUT_OF_CREDITS') {
-            pollError =
-                'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
-            hitLimitOrAuth = true;
-            if (mounted) {
-              setState(() => _hitNeedLogin = false);
-            }
-            unawaited(_refreshAccountState(verifyWithServer: true));
-            break;
-          } else if (status == 'CREDIT_CONFIRM') {
-            pollError =
-                'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản để chạy tiếp bằng điểm của bạn.';
-            hitLimitOrAuth = true;
-            break;
-          } else if (status == 'OVERLOADED') {
-            pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
-            needPageReload = true;
-            break;
-          } else if (status == 'SWAL' || status == 'ERROR') {
-            pollError = (poll['message'] ?? 'Lỗi từ trang web').toString();
-            needPageReload = true;
-            break;
-          } else if (status == 'RESULT_VISIBLE') {
-            final String foundUrl = (poll['url'] ?? '').toString();
-            final bool isNew = poll['isNew'] == true;
-            if (foundUrl.isNotEmpty && (isNew || sawTransition)) {
-              resultImgUrl = foundUrl;
-              break;
-            }
-          } else {
-            if (poll['wrapperVisible'] == false) {
-              sawTransition = true;
-            }
-            final String progress = (poll['progress'] ?? '').toString();
-            if (progress.isNotEmpty && mounted) {
-              setState(() =>
-                  _statusLog = 'Ảnh ${i + 1}/${_targets.length}: $progress');
-            }
-          }
-        }
-
-        if (!mounted || !_isRunning) break;
-
-        if (hitLimitOrAuth) {
-          setState(() {
-            _targets[i].status = ItemStatus.error;
-            _targets[i].errorMessage = pollError;
-            _statusLog = pollError!;
-          });
+      for (final int i in indicesToRun) {
+        if (!mounted || !_isRunning) {
+          wasCancelledByUser = true;
           break;
         }
 
-        if (resultImgUrl != null) {
-          setState(() => _statusLog = 'Đang tải & lưu ảnh ${i + 1}/${_targets.length}...');
-          final response = await http.get(
-            Uri.parse(resultImgUrl),
-            headers: const {
-              'Referer': _targetUrl,
-              'User-Agent': _mobileUserAgent,
-            },
-          ).timeout(const Duration(seconds: 30));
+        final DateTime itemStart = DateTime.now();
+        bool itemSucceeded = false;
+        String? finalError;
 
-          if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
-            await _saveImageToGallery(response.bodyBytes, i + 1);
-            await _loadAppGallery();
+        setState(() {
+          _targets[i].status = ItemStatus.processing;
+          _targets[i].errorMessage = null;
+        });
+
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+          if (!mounted || !_isRunning) {
+            wasCancelledByUser = true;
+            break;
+          }
+
+          bool shouldRetry = false;
+          String? attemptError;
+
+          setState(() {
+            _statusLog = needPageReload
+                ? 'Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${_targets.length}...'
+                : 'Đang chuẩn bị ảnh ${i + 1}/${_targets.length}...';
+          });
+
+          try {
+            if (needPageReload) {
+              await _loadFreshPage();
+              if (!mounted || !_isRunning) {
+                wasCancelledByUser = true;
+                break;
+              }
+              needPageReload = false;
+              needSourceUpload = true;
+            }
+
+            final Uint8List targetBytes = await _targets[i].file.readAsBytes();
+            final _ImageFormat targetFmt = _detectImageFormat(targetBytes);
+            final String targetBase64 = base64Encode(targetBytes);
+
+            setState(() => _statusLog =
+                'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
+
+            final Map<String, dynamic> startRes = await _injectAndStartSwap(
+              targetB64: targetBase64,
+              targetName: 'target_$i.${targetFmt.ext}',
+              targetMime: targetFmt.mime,
+              sourceB64: sourceBase64,
+              sourceName: 'source.${sourceFmt.ext}',
+              sourceMime: sourceFmt.mime,
+              forceUploadSource: needSourceUpload,
+            );
+
+            if (!mounted || !_isRunning) {
+              wasCancelledByUser = true;
+              break;
+            }
+
+            if (startRes['ok'] != true) {
+              attemptError =
+                  '${startRes['code'] ?? 'ERR'}: ${startRes['message'] ?? 'Không rõ lỗi'}';
+              needPageReload = true;
+              shouldRetry = true;
+            } else {
+              needSourceUpload = false;
+              final String prevUrl = (startRes['prevUrl'] ?? '').toString();
+
+              setState(() => _statusLog =
+                  'AI đang xử lý ảnh ${i + 1}/${_targets.length}...');
+
+              String? resultImgUrl;
+              String? pollError;
+              bool sawTransition = prevUrl.isEmpty;
+
+              for (int sec = 0; sec < 90; sec++) {
+                await Future.delayed(const Duration(seconds: 1));
+                if (!mounted || !_isRunning) {
+                  wasCancelledByUser = true;
+                  break;
+                }
+
+                final Map<String, dynamic> poll = await _pollSwapStatus(
+                  prevUrl,
+                  autoConfirmCredits: _autoUseCredits,
+                );
+                final String status = (poll['status'] ?? 'RUNNING').toString();
+
+                if (status == 'NEED_LOGIN') {
+                  pollError =
+                      'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
+                  hitLimitOrAuth = true;
+                  if (mounted) {
+                    setState(() => _hitNeedLogin = true);
+                  }
+                  break;
+                } else if (status == 'OUT_OF_CREDITS') {
+                  pollError =
+                      'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
+                  hitLimitOrAuth = true;
+                  if (mounted) {
+                    setState(() => _hitNeedLogin = false);
+                  }
+                  unawaited(_refreshAccountState(verifyWithServer: true));
+                  break;
+                } else if (status == 'CREDIT_CONFIRM') {
+                  pollError =
+                      'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản để chạy tiếp bằng điểm của bạn.';
+                  hitLimitOrAuth = true;
+                  break;
+                } else if (status == 'OVERLOADED') {
+                  pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
+                  needPageReload = true;
+                  shouldRetry = true;
+                  break;
+                } else if (status == 'SWAL' || status == 'ERROR') {
+                  pollError =
+                      (poll['message'] ?? 'Lỗi từ trang web').toString();
+                  needPageReload = true;
+                  break;
+                } else if (status == 'RESULT_VISIBLE') {
+                  final String foundUrl = (poll['url'] ?? '').toString();
+                  final bool isNew = poll['isNew'] == true;
+                  if (foundUrl.isNotEmpty && (isNew || sawTransition)) {
+                    resultImgUrl = foundUrl;
+                    break;
+                  }
+                } else {
+                  if (poll['wrapperVisible'] == false) {
+                    sawTransition = true;
+                  }
+                  final String progress = (poll['progress'] ?? '').toString();
+                  if (progress.isNotEmpty && mounted) {
+                    setState(() => _statusLog =
+                        'Ảnh ${i + 1}/${_targets.length}: $progress');
+                  }
+                }
+              }
+
+              if (wasCancelledByUser || !mounted || !_isRunning) {
+                wasCancelledByUser = true;
+                break;
+              }
+
+              if (hitLimitOrAuth) {
+                finalError = pollError;
+                break;
+              }
+
+              if (resultImgUrl != null) {
+                setState(() => _statusLog =
+                    'Đang tải & lưu ảnh ${i + 1}/${_targets.length}...');
+                final response = await http.get(
+                  Uri.parse(resultImgUrl),
+                  headers: const {
+                    'Referer': _targetUrl,
+                    'User-Agent': _mobileUserAgent,
+                  },
+                ).timeout(const Duration(seconds: 30));
+
+                if (response.statusCode == 200 &&
+                    response.bodyBytes.isNotEmpty) {
+                  final savedUri =
+                      await _saveImageToGallery(response.bodyBytes, i + 1);
+                  await _loadAppGallery();
+                  if (!mounted) break;
+                  setState(() {
+                    _targets[i].resultBytes = response.bodyBytes;
+                    _targets[i].savedUri = savedUri;
+                    _targets[i].status = ItemStatus.done;
+                    _completedCount = _targets
+                        .where((item) => item.status == ItemStatus.done)
+                        .length;
+                    _statusLog =
+                        'Đã lưu ảnh ${i + 1}/${_targets.length} vào Pictures/${_effectiveSaveAlbum()}!';
+                  });
+                  unawaited(_refreshAccountState());
+                  itemSucceeded = true;
+                  break;
+                } else {
+                  attemptError =
+                      'Tải ảnh kết quả thất bại (HTTP ${response.statusCode})';
+                  shouldRetry = true;
+                }
+              } else if (pollError != null) {
+                attemptError = pollError;
+              } else {
+                attemptError = 'Quá thời gian chờ (90s) ở ảnh ${i + 1}';
+                needPageReload = true;
+                shouldRetry = true;
+              }
+            }
+          } catch (e) {
+            if (!mounted || !_isRunning) {
+              wasCancelledByUser = true;
+              break;
+            }
+            attemptError = 'Lỗi ngoại lệ: $e';
+            needPageReload = true;
+            shouldRetry = true;
+          }
+
+          if (wasCancelledByUser || !mounted || !_isRunning) {
+            wasCancelledByUser = true;
+            break;
+          }
+
+          if (shouldRetry && attempt + 1 < maxAttempts) {
+            final int delaySec = attempt == 0 ? 4 : 7;
             setState(() {
-              _targets[i].resultBytes = response.bodyBytes;
-              _targets[i].status = ItemStatus.done;
-              _completedCount = _targets
-                  .where((item) => item.status == ItemStatus.done)
-                  .length;
               _statusLog =
-                  'Đã lưu ảnh ${i + 1}/${_targets.length} vào Pictures/AIFaceSwap_Auto!';
+                  'Ảnh ${i + 1} gặp lỗi tạm thời — tự thử lại lần ${attempt + 1}/${maxAttempts - 1}...';
             });
-            unawaited(_refreshAccountState());
+            for (int w = 0; w < delaySec; w++) {
+              await Future.delayed(const Duration(seconds: 1));
+              if (!mounted || !_isRunning) {
+                wasCancelledByUser = true;
+                break;
+              }
+            }
+            if (wasCancelledByUser) break;
           } else {
+            finalError = attemptError;
+            break;
+          }
+        }
+
+        if (wasCancelledByUser || !mounted || !_isRunning) {
+          if (mounted &&
+              !itemSucceeded &&
+              _targets[i].status == ItemStatus.processing) {
             setState(() {
-              _targets[i].status = ItemStatus.error;
-              _targets[i].errorMessage =
-                  'Tải ảnh kết quả thất bại (HTTP ${response.statusCode})';
-              _statusLog = _targets[i].errorMessage!;
+              _targets[i].status = ItemStatus.waiting;
             });
           }
+          wasCancelledByUser = true;
+          break;
+        }
+
+        if (itemSucceeded) {
+          runSucceeded++;
+          _itemDurationMs
+              .add(DateTime.now().difference(itemStart).inMilliseconds);
+          setState(() => _runProcessedCount++);
         } else {
-          final String err =
-              pollError ?? 'Quá thời gian chờ (90s) ở ảnh ${i + 1}';
+          runFailed++;
           setState(() {
             _targets[i].status = ItemStatus.error;
-            _targets[i].errorMessage = err;
-            _statusLog = err;
+            _targets[i].errorMessage = finalError ?? 'Lỗi không rõ nguyên nhân';
+            _statusLog = _targets[i].errorMessage!;
+            if (!hitLimitOrAuth) {
+              _runProcessedCount++;
+            }
           });
-          needPageReload = true;
+          if (hitLimitOrAuth) {
+            break;
+          }
         }
-      } catch (e) {
-        if (!mounted) break;
-        setState(() {
-          _targets[i].status = ItemStatus.error;
-          _targets[i].errorMessage = 'Lỗi ngoại lệ: $e';
-          _statusLog = 'Lỗi ở ảnh ${i + 1}: $e';
-        });
-        needPageReload = true;
       }
+    } finally {
+      unawaited(_setKeepScreenOn(false));
     }
 
     if (mounted) {
       setState(() {
         _isRunning = false;
         if (!hitLimitOrAuth) {
-          _statusLog = 'Hoàn tất $_completedCount/${_targets.length} ảnh';
+          _statusLog = wasCancelledByUser
+              ? 'Đã dừng ($_completedCount/${_targets.length} ảnh)'
+              : 'Hoàn tất $_completedCount/${_targets.length} ảnh';
         }
       });
+
+      if (!wasCancelledByUser &&
+          _notifyOnDone &&
+          (runSucceeded > 0 || runFailed > 0)) {
+        HapticFeedback.heavyImpact();
+        final String title =
+            hitLimitOrAuth ? 'FaceSwap tạm dừng' : 'Hoàn tất xử lý ảnh';
+        final String body =
+            'Xong $runSucceeded ảnh${runFailed > 0 ? ', $runFailed lỗi' : ''} — lưu tại Pictures/${_effectiveSaveAlbum()}';
+        unawaited(_notifyBatchDone(title, body));
+      }
     }
   }
 
@@ -2042,14 +2672,16 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     final bytes = item.resultBytes;
     if (bytes == null) return;
     try {
-      await _saveImageToGallery(bytes, index + 1);
+      final savedUri = await _saveImageToGallery(bytes, index + 1);
+      item.savedUri = savedUri;
       await _loadAppGallery();
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text('Đã tải ảnh #${index + 1} vào Thư viện (AIFaceSwap_Auto)'),
+            content: Text(
+                'Đã tải ảnh #${index + 1} vào Pictures/${_effectiveSaveAlbum()}'),
             duration: const Duration(seconds: 2),
           ),
         );
@@ -2066,58 +2698,40 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     }
   }
 
+  Future<void> _shareBatchItem(BatchItem item, int index) async {
+    final bytes = item.resultBytes;
+    if (bytes == null) return;
+    try {
+      if (item.savedUri == null || item.savedUri!.isEmpty) {
+        final uri = await _saveImageToGallery(bytes, index + 1);
+        item.savedUri = uri;
+        await _loadAppGallery();
+      }
+      if (item.savedUri != null && item.savedUri!.isNotEmpty) {
+        await _shareUris([item.savedUri!]);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Lỗi chia sẻ ảnh #${index + 1}: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+    }
+  }
+
   void _showItemDialog(BatchItem item, int index) {
     if (item.resultBytes != null) {
       showDialog<void>(
         context: context,
-        builder: (ctx) => Dialog(
-          backgroundColor: const Color(0xFF1A1D24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text('Ảnh kết quả #${index + 1}',
-                        style: const TextStyle(fontWeight: FontWeight.bold)),
-                    IconButton(
-                      icon: const Icon(Icons.close),
-                      onPressed: () => Navigator.of(ctx).pop(),
-                    ),
-                  ],
-                ),
-              ),
-              Flexible(
-                child: InteractiveViewer(
-                  child: Image.memory(item.resultBytes!, fit: BoxFit.contain),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-                child: SizedBox(
-                  width: double.infinity,
-                  height: 44,
-                  child: ElevatedButton.icon(
-                    onPressed: () => _downloadSingleImage(item, index),
-                    icon: const Icon(Icons.download, color: Colors.white),
-                    label: const Text(
-                      'Tải ảnh về máy',
-                      style: TextStyle(
-                          color: Colors.white, fontWeight: FontWeight.w600),
-                    ),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF6C5CE7),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
+        builder: (_) => _ResultPreviewDialog(
+          item: item,
+          index: index,
+          onDownload: () => _downloadSingleImage(item, index),
+          onShare: () => _shareBatchItem(item, index),
         ),
       );
     } else if (item.errorMessage != null) {
@@ -2152,10 +2766,23 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   Expanded(
-                    child: Text(
-                      entry.name.isNotEmpty ? entry.name : 'Bộ sưu tập #${index + 1}',
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          entry.name.isNotEmpty
+                              ? entry.name
+                              : 'Bộ sưu tập #${index + 1}',
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        if (entry.folder.isNotEmpty)
+                          Text(
+                            'Thư mục: ${entry.folder}',
+                            style: const TextStyle(
+                                color: Colors.white54, fontSize: 11),
+                          ),
+                      ],
                     ),
                   ),
                   IconButton(
@@ -2201,10 +2828,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     child: SizedBox(
                       height: 44,
                       child: ElevatedButton.icon(
-                        onPressed: () => _downloadGalleryEntry(entry, index),
-                        icon: const Icon(Icons.download, color: Colors.white),
+                        onPressed: () => _shareUris([entry.uri]),
+                        icon: const Icon(Icons.share, color: Colors.white),
                         label: const Text(
-                          'Lưu bản sao',
+                          'Chia sẻ',
                           style: TextStyle(
                               color: Colors.white, fontWeight: FontWeight.w600),
                         ),
@@ -2217,7 +2844,22 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    height: 44,
+                    child: OutlinedButton(
+                      onPressed: () => _downloadGalleryEntry(entry, index),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white24),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      child: const Icon(Icons.download),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
                   SizedBox(
                     height: 44,
                     child: OutlinedButton(
@@ -2244,42 +2886,198 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     );
   }
 
+  Future<void> _deleteSelectedGalleryImages() async {
+    final uris = _selectedGalleryUris.toList();
+    if (uris.isEmpty) return;
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A1D24),
+        title: const Text('Xác nhận xóa'),
+        content: Text('Xóa ${uris.length} ảnh đã chọn khỏi máy?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Hủy'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style: TextButton.styleFrom(foregroundColor: Colors.redAccent),
+            child: const Text('Xóa'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await _galleryChannel.invokeMethod<int>(
+        'deleteGalleryImages',
+        {'uris': uris},
+      );
+    } catch (_) {
+      for (final u in uris) {
+        try {
+          await _galleryChannel.invokeMethod<bool>(
+            'deleteGalleryImage',
+            {'uri': u},
+          );
+        } catch (_) {}
+      }
+    }
+    for (final u in uris) {
+      _thumbCache.remove(u);
+    }
+    if (mounted) {
+      setState(() {
+        _gallerySelectionMode = false;
+        _selectedGalleryUris.clear();
+      });
+    }
+    await _loadAppGallery();
+  }
+
   Widget _buildGalleryTab() {
+    final Set<String> folderSet = _galleryEntries.map((e) => e.folder).toSet();
+    final List<String> sortedFolders = folderSet.toList()
+      ..sort((a, b) {
+        if (a.isEmpty) return -1;
+        if (b.isEmpty) return 1;
+        return b.compareTo(a);
+      });
+    final List<GalleryEntry> visibleEntries = _selectedFolderFilter == null
+        ? _galleryEntries
+        : _galleryEntries
+            .where((e) => e.folder == _selectedFolderFilter)
+            .toList();
+
     return Container(
       color: const Color(0xFF0F1115),
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+          if (_gallerySelectionMode)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Đã chọn ${_selectedGalleryUris.length}/${visibleEntries.length}',
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w600, fontSize: 16),
+                ),
+                Row(
+                  children: [
+                    TextButton(
+                      onPressed: visibleEntries.isEmpty
+                          ? null
+                          : () {
+                              setState(() {
+                                final visibleUris =
+                                    visibleEntries.map((e) => e.uri).toSet();
+                                final allSelected = visibleUris.every(
+                                    (u) => _selectedGalleryUris.contains(u));
+                                if (allSelected) {
+                                  _selectedGalleryUris.removeAll(visibleUris);
+                                } else {
+                                  _selectedGalleryUris.addAll(visibleUris);
+                                }
+                              });
+                            },
+                      child: Text(
+                        visibleEntries.isNotEmpty &&
+                                visibleEntries.every(
+                                    (e) => _selectedGalleryUris.contains(e.uri))
+                            ? 'Bỏ chọn'
+                            : 'Chọn tất cả',
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        setState(() {
+                          _gallerySelectionMode = false;
+                          _selectedGalleryUris.clear();
+                        });
+                      },
+                      child: const Text('Hủy'),
+                    ),
+                  ],
+                ),
+              ],
+            )
+          else
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Bộ sưu tập (${visibleEntries.length} ảnh)',
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w600, fontSize: 16),
+                    ),
+                    const Text(
+                      'Đồng bộ trực tiếp thư mục Pictures/$_albumName',
+                      style: TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ],
+                ),
+                Row(
+                  children: [
+                    if (_galleryEntries.isNotEmpty)
+                      IconButton(
+                        onPressed: () =>
+                            setState(() => _gallerySelectionMode = true),
+                        tooltip: 'Chọn nhiều ảnh',
+                        icon:
+                            const Icon(Icons.checklist, color: Colors.white70),
+                      ),
+                    IconButton(
+                      onPressed: _loadAppGallery,
+                      tooltip: 'Làm mới danh sách',
+                      icon: const Icon(Icons.refresh, color: Colors.white70),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          if (sortedFolders.length > 1) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 36,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
                 children: [
-                  Text(
-                    'Bộ sưu tập (${_galleryEntries.length} ảnh)',
-                    style: const TextStyle(
-                        fontWeight: FontWeight.w600, fontSize: 16),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: const Text('Tất cả', style: TextStyle(fontSize: 12)),
+                      selected: _selectedFolderFilter == null,
+                      onSelected: (_) =>
+                          setState(() => _selectedFolderFilter = null),
+                    ),
                   ),
-                  const Text(
-                    'Đồng bộ trực tiếp thư mục Pictures/$_albumName',
-                    style: TextStyle(color: Colors.white38, fontSize: 11),
-                  ),
+                  ...sortedFolders.map((folder) => Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(
+                            folder.isEmpty ? 'Thư mục gốc' : folder,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          selected: _selectedFolderFilter == folder,
+                          onSelected: (_) =>
+                              setState(() => _selectedFolderFilter = folder),
+                        ),
+                      )),
                 ],
               ),
-              IconButton(
-                onPressed: _loadAppGallery,
-                tooltip: 'Làm mới danh sách',
-                icon: const Icon(Icons.refresh, color: Colors.white70),
-              ),
-            ],
-          ),
+            ),
+          ],
           const SizedBox(height: 10),
           Expanded(
             child: RefreshIndicator(
               onRefresh: _loadAppGallery,
-              child: _galleryEntries.isEmpty
+              child: visibleEntries.isEmpty
                   ? ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
                       children: [
@@ -2320,66 +3118,113 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         crossAxisSpacing: 8,
                         mainAxisSpacing: 8,
                       ),
-                      itemCount: _galleryEntries.length,
+                      itemCount: visibleEntries.length,
                       itemBuilder: (context, index) {
-                        final entry = _galleryEntries[index];
+                        final entry = visibleEntries[index];
                         final thumbBytes = _thumbCache[entry.uri];
+                        final bool isSelected =
+                            _selectedGalleryUris.contains(entry.uri);
                         if (thumbBytes == null) {
                           _ensureThumbnail(entry.uri);
                         }
                         return GestureDetector(
-                          onTap: () => _showGalleryDialog(entry, index),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                thumbBytes != null
-                                    ? Image.memory(
-                                        thumbBytes,
-                                        fit: BoxFit.cover,
-                                      )
-                                    : Container(
-                                        color: const Color(0xFF1A1D24),
-                                        child: const Center(
-                                          child: SizedBox(
-                                            width: 20,
-                                            height: 20,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 2,
-                                              color: Colors.white38,
+                          onLongPress: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              _gallerySelectionMode = true;
+                              _selectedGalleryUris.add(entry.uri);
+                            });
+                          },
+                          onTap: () {
+                            if (_gallerySelectionMode) {
+                              setState(() {
+                                if (isSelected) {
+                                  _selectedGalleryUris.remove(entry.uri);
+                                } else {
+                                  _selectedGalleryUris.add(entry.uri);
+                                }
+                              });
+                            } else {
+                              _showGalleryDialog(entry, index);
+                            }
+                          },
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              border: isSelected
+                                  ? Border.all(
+                                      color: const Color(0xFF6C5CE7), width: 3)
+                                  : null,
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  thumbBytes != null
+                                      ? Image.memory(
+                                          thumbBytes,
+                                          fit: BoxFit.cover,
+                                        )
+                                      : Container(
+                                          color: const Color(0xFF1A1D24),
+                                          child: const Center(
+                                            child: SizedBox(
+                                              width: 20,
+                                              height: 20,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2,
+                                                color: Colors.white38,
+                                              ),
                                             ),
                                           ),
                                         ),
+                                  if (isSelected)
+                                    Container(color: Colors.black26),
+                                  if (_gallerySelectionMode)
+                                    Positioned(
+                                      top: 6,
+                                      right: 6,
+                                      child: Icon(
+                                        isSelected
+                                            ? Icons.check_circle
+                                            : Icons.radio_button_unchecked,
+                                        color: isSelected
+                                            ? const Color(0xFF6C5CE7)
+                                            : Colors.white70,
+                                        size: 22,
                                       ),
-                                Positioned(
-                                  right: 6,
-                                  bottom: 6,
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: () =>
-                                        _downloadGalleryEntry(entry, index),
-                                    child: Container(
-                                      padding: const EdgeInsets.all(6),
-                                      decoration: const BoxDecoration(
-                                        color: Color(0xEB6C5CE7),
-                                        shape: BoxShape.circle,
-                                        boxShadow: [
-                                          BoxShadow(
-                                            color: Colors.black45,
-                                            blurRadius: 4,
+                                    )
+                                  else
+                                    Positioned(
+                                      right: 6,
+                                      bottom: 6,
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: () => _downloadGalleryEntry(
+                                            entry, index),
+                                        child: Container(
+                                          padding: const EdgeInsets.all(6),
+                                          decoration: const BoxDecoration(
+                                            color: Color(0xEB6C5CE7),
+                                            shape: BoxShape.circle,
+                                            boxShadow: [
+                                              BoxShadow(
+                                                color: Colors.black45,
+                                                blurRadius: 4,
+                                              ),
+                                            ],
                                           ),
-                                        ],
-                                      ),
-                                      child: const Icon(
-                                        Icons.download,
-                                        color: Colors.white,
-                                        size: 16,
+                                          child: const Icon(
+                                            Icons.download,
+                                            color: Colors.white,
+                                            size: 16,
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         );
@@ -2387,6 +3232,55 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     ),
             ),
           ),
+          if (_gallerySelectionMode) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 46,
+                    child: ElevatedButton.icon(
+                      onPressed: _selectedGalleryUris.isEmpty
+                          ? null
+                          : () => _shareUris(_selectedGalleryUris.toList()),
+                      icon: const Icon(Icons.share, color: Colors.white),
+                      label: Text(
+                        'Chia sẻ (${_selectedGalleryUris.length})',
+                        style: const TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w600),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF6C5CE7),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: SizedBox(
+                    height: 46,
+                    child: OutlinedButton.icon(
+                      onPressed: _selectedGalleryUris.isEmpty
+                          ? null
+                          : _deleteSelectedGalleryImages,
+                      icon: const Icon(Icons.delete_outline),
+                      label: Text('Xóa (${_selectedGalleryUris.length})'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.redAccent,
+                        side: const BorderSide(color: Colors.redAccent),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
@@ -2396,6 +3290,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   Widget build(BuildContext context) {
     final int remaining =
         _targets.where((item) => item.status != ItemStatus.done).length;
+    final int failedCount =
+        _targets.where((item) => item.status == ItemStatus.error).length;
 
     return Scaffold(
       appBar: AppBar(
@@ -2411,12 +3307,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               ),
               child: Image.asset('assets/app_logo.png', fit: BoxFit.contain),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             const Flexible(
               child: Text(
                 'FaceSwap Auto 20',
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontWeight: FontWeight.bold),
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
               ),
             ),
           ],
@@ -2425,13 +3321,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         elevation: 0,
         actions: [
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
             child: InkWell(
               onTap: _showAccountSheet,
               borderRadius: BorderRadius.circular(20),
               child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
                   color: _account.loggedIn
                       ? const Color(0x2A2ECC71)
@@ -2449,7 +3345,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       ? [
                           const Icon(Icons.account_circle,
                               size: 16, color: Colors.greenAccent),
-                          const SizedBox(width: 5),
+                          const SizedBox(width: 4),
                           const Icon(Icons.monetization_on,
                               size: 14, color: Colors.amberAccent),
                           const SizedBox(width: 3),
@@ -2464,7 +3360,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         ]
                       : const [
                           Icon(Icons.login, size: 15, color: Colors.white),
-                          SizedBox(width: 5),
+                          SizedBox(width: 4),
                           Text(
                             'Đăng nhập',
                             style: TextStyle(
@@ -2479,6 +3375,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             ),
           ),
           IconButton(
+            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.tune),
+            tooltip: 'Cài đặt chạy batch & thư mục lưu',
+            onPressed: _showBatchSettingsSheet,
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
             icon: Icon(_showWebDebug ? Icons.visibility_off : Icons.web),
             tooltip: _showWebDebug
                 ? 'Quay lại giao diện chính'
@@ -2631,14 +3534,14 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           if (!_showWebDebug && _currentTab == 0)
             Container(
               color: const Color(0xFF0F1115),
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   GestureDetector(
                     onTap: _pickSourceFace,
                     child: Container(
-                      height: 120,
+                      height: 96,
                       decoration: BoxDecoration(
                         color: const Color(0xFF1A1D24),
                         borderRadius: BorderRadius.circular(16),
@@ -2649,8 +3552,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 Icon(Icons.face,
-                                    size: 36, color: Color(0xFF6C5CE7)),
-                                SizedBox(height: 8),
+                                    size: 32, color: Color(0xFF6C5CE7)),
+                                SizedBox(height: 6),
                                 Text('1. Chọn ảnh khuôn mặt gốc',
                                     style:
                                         TextStyle(fontWeight: FontWeight.w600)),
@@ -2662,31 +3565,182 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                                   borderRadius: const BorderRadius.horizontal(
                                       left: Radius.circular(16)),
                                   child: Image.file(_sourceFace!,
-                                      width: 120,
-                                      height: 120,
-                                      fit: BoxFit.cover),
+                                      width: 96, height: 96, fit: BoxFit.cover),
                                 ),
-                                const SizedBox(width: 16),
+                                const SizedBox(width: 12),
                                 const Expanded(
                                   child: Text(
                                       'Đã chọn khuôn mặt gốc\n(Chạm để đổi ảnh)',
-                                      style: TextStyle(color: Colors.white70)),
+                                      style: TextStyle(
+                                          color: Colors.white70, fontSize: 13)),
                                 ),
+                                if (!_isRunning)
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: TextButton.icon(
+                                      onPressed: _saveCurrentFaceAsPreset,
+                                      icon: const Icon(
+                                        Icons.bookmark_add_outlined,
+                                        size: 18,
+                                      ),
+                                      label: const Text('Lưu mẫu',
+                                          style: TextStyle(fontSize: 12)),
+                                    ),
+                                  ),
                               ],
                             ),
                     ),
                   ),
-                  const SizedBox(height: 16),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text('2. Danh sách ảnh (${_targets.length}/20)',
-                          style: const TextStyle(fontWeight: FontWeight.w600)),
-                      TextButton.icon(
-                        onPressed: _isRunning ? null : _pickTargets,
-                        icon: const Icon(Icons.photo_library),
-                        label: const Text('Chọn 20 ảnh'),
+                  if (_facePresets.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: 54,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: _facePresets.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 8),
+                        itemBuilder: (context, idx) {
+                          final preset = _facePresets[idx];
+                          final bool selected = _selectedPresetId == preset.id;
+                          return GestureDetector(
+                            onTap: _isRunning
+                                ? null
+                                : () {
+                                    setState(() {
+                                      _sourceFace = File(preset.path);
+                                      _selectedPresetId = preset.id;
+                                    });
+                                    unawaited(_saveLocalPrefs());
+                                  },
+                            child: Container(
+                              padding: const EdgeInsets.fromLTRB(5, 5, 6, 5),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? const Color(0x336C5CE7)
+                                    : const Color(0xFF1A1D24),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: selected
+                                      ? const Color(0xFF6C5CE7)
+                                      : Colors.white12,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Image.file(
+                                      File(preset.path),
+                                      width: 42,
+                                      height: 42,
+                                      fit: BoxFit.cover,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  ConstrainedBox(
+                                    constraints:
+                                        const BoxConstraints(maxWidth: 88),
+                                    child: Text(
+                                      preset.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: selected
+                                            ? FontWeight.w600
+                                            : FontWeight.normal,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ),
+                                  if (!_isRunning) ...[
+                                    const SizedBox(width: 4),
+                                    GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onTap: () => _deleteFacePreset(preset),
+                                      child: const Padding(
+                                        padding: EdgeInsets.all(2),
+                                        child: Icon(
+                                          Icons.close,
+                                          size: 14,
+                                          color: Colors.white54,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '2. Danh sách ảnh (${_targets.length}/20)',
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                            GestureDetector(
+                              onTap: _showBatchSettingsSheet,
+                              child: Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(Icons.folder_outlined,
+                                        size: 13, color: Colors.white54),
+                                    const SizedBox(width: 4),
+                                    Flexible(
+                                      child: Text(
+                                        'Lưu: Pictures/${_effectiveSaveAlbum()}',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            color: Colors.white54,
+                                            fontSize: 11),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_targets.isNotEmpty && !_isRunning)
+                        IconButton(
+                          onPressed: _clearAllTargets,
+                          tooltip: 'Xóa danh sách ảnh',
+                          visualDensity: VisualDensity.compact,
+                          icon: const Icon(Icons.delete_sweep_outlined,
+                              color: Colors.white54, size: 20),
+                        ),
+                      if (_targets.isNotEmpty && _targets.length < 20)
+                        TextButton.icon(
+                          onPressed: _isRunning
+                              ? null
+                              : () => _pickTargets(append: true),
+                          icon: const Icon(Icons.add_photo_alternate_outlined,
+                              size: 18),
+                          label: const Text('Thêm'),
+                        )
+                      else
+                        TextButton.icon(
+                          onPressed: _isRunning
+                              ? null
+                              : () => _pickTargets(append: false),
+                          icon: const Icon(Icons.photo_library, size: 18),
+                          label:
+                              Text(_targets.isEmpty ? 'Chọn ảnh' : 'Đổi ảnh'),
+                        ),
                     ],
                   ),
                   const SizedBox(height: 8),
@@ -2777,6 +3831,27 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                                           ),
                                         ),
                                       ],
+                                      if (!_isRunning)
+                                        Positioned(
+                                          top: 3,
+                                          right: 3,
+                                          child: GestureDetector(
+                                            behavior: HitTestBehavior.opaque,
+                                            onTap: () => _removeTargetAt(index),
+                                            child: Container(
+                                              padding: const EdgeInsets.all(3),
+                                              decoration: const BoxDecoration(
+                                                color: Colors.black54,
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const Icon(
+                                                Icons.close,
+                                                color: Colors.white,
+                                                size: 13,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
                                     ],
                                   ),
                                 ),
@@ -2784,7 +3859,42 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                             },
                           ),
                   ),
-                  const SizedBox(height: 12),
+                  if (_runTotalCount > 0 &&
+                      (_isRunning || _runProcessedCount > 0)) ...[
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          'Tiến độ: $_runProcessedCount/$_runTotalCount (${((_runProcessedCount / _runTotalCount) * 100).round()}%)',
+                          style: const TextStyle(
+                              color: Colors.white70, fontSize: 12),
+                        ),
+                        if (_isRunning)
+                          Text(
+                            _formatEta(),
+                            style: const TextStyle(
+                              color: Color(0xFFA29BFE),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value:
+                            (_runProcessedCount / _runTotalCount).clamp(0.0, 1.0),
+                        minHeight: 6,
+                        backgroundColor: const Color(0xFF1F242E),
+                        valueColor: const AlwaysStoppedAnimation<Color>(
+                            Color(0xFF6C5CE7)),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
                   Text(
                     _statusLog,
                     textAlign: TextAlign.center,
@@ -2809,6 +3919,31 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         ),
                         style: OutlinedButton.styleFrom(
                           side: const BorderSide(color: Colors.amberAccent),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (!_isRunning && failedCount > 0 && _sourceFace != null) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 42,
+                      child: OutlinedButton.icon(
+                        onPressed: () =>
+                            _startBatchAutomation(retryErrorsOnly: true),
+                        icon: const Icon(Icons.refresh,
+                            color: Colors.orangeAccent),
+                        label: Text(
+                          'Chạy lại $failedCount ảnh lỗi',
+                          style: const TextStyle(
+                            color: Colors.orangeAccent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Colors.orangeAccent),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
@@ -3903,6 +5038,640 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
                   _buildSavedAccountsSection(),
                 ],
               ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HorizontalSplitClipper extends CustomClipper<Rect> {
+  final double fraction;
+  const _HorizontalSplitClipper(this.fraction);
+
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(
+      0, 0, size.width * fraction.clamp(0.0, 1.0), size.height);
+
+  @override
+  bool shouldReclip(covariant _HorizontalSplitClipper oldClipper) =>
+      oldClipper.fraction != fraction;
+}
+
+class _BeforeAfterCompareView extends StatefulWidget {
+  final File originalFile;
+  final Uint8List resultBytes;
+
+  const _BeforeAfterCompareView({
+    required this.originalFile,
+    required this.resultBytes,
+  });
+
+  @override
+  State<_BeforeAfterCompareView> createState() =>
+      _BeforeAfterCompareViewState();
+}
+
+class _BeforeAfterCompareViewState extends State<_BeforeAfterCompareView> {
+  double _splitFraction = 0.5;
+
+  void _updateFraction(double localDx, double width) {
+    if (width <= 0) return;
+    setState(() {
+      _splitFraction = (localDx / width).clamp(0.02, 0.98);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final double w = constraints.maxWidth;
+        final double h =
+            constraints.hasBoundedHeight ? constraints.maxHeight : 340.0;
+        final double lineLeft = (w * _splitFraction - 1).clamp(0.0, w - 2);
+        final double handleLeft =
+            (w * _splitFraction - 16).clamp(0.0, (w - 32).clamp(0.0, w));
+        final double handleTop =
+            (h / 2 - 16).clamp(0.0, (h - 32).clamp(0.0, h));
+
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onHorizontalDragUpdate: (d) =>
+              _updateFraction(d.localPosition.dx, w),
+          onTapDown: (d) => _updateFraction(d.localPosition.dx, w),
+          child: SizedBox(
+            width: w,
+            height: h,
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Image.file(
+                    widget.originalFile,
+                    width: w,
+                    height: h,
+                    fit: BoxFit.contain,
+                  ),
+                ),
+                Positioned.fill(
+                  child: ClipRect(
+                    clipper: _HorizontalSplitClipper(_splitFraction),
+                    child: Image.memory(
+                      widget.resultBytes,
+                      width: w,
+                      height: h,
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  left: lineLeft,
+                  top: 0,
+                  bottom: 0,
+                  child: Container(
+                    width: 2,
+                    color: Colors.white,
+                  ),
+                ),
+                Positioned(
+                  left: handleLeft,
+                  top: handleTop,
+                  child: Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF6C5CE7),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white, width: 2),
+                      boxShadow: const [
+                        BoxShadow(color: Colors.black54, blurRadius: 4),
+                      ],
+                    ),
+                    child: const Icon(
+                      Icons.compare_arrows,
+                      color: Colors.white,
+                      size: 18,
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 8,
+                  left: 8,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Text(
+                      'Sau',
+                      style: TextStyle(
+                        color: Colors.greenAccent,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  top: 8,
+                  right: 8,
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Text(
+                      'Gốc',
+                      style: TextStyle(
+                        color: Colors.white70,
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _ResultPreviewDialog extends StatefulWidget {
+  final BatchItem item;
+  final int index;
+  final Future<void> Function() onDownload;
+  final Future<void> Function() onShare;
+
+  const _ResultPreviewDialog({
+    required this.item,
+    required this.index,
+    required this.onDownload,
+    required this.onShare,
+  });
+
+  @override
+  State<_ResultPreviewDialog> createState() => _ResultPreviewDialogState();
+}
+
+class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
+  bool _compareMode = false;
+  bool _downloading = false;
+  bool _sharing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final resultBytes = widget.item.resultBytes!;
+    return Dialog(
+      backgroundColor: const Color(0xFF1A1D24),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 8, 6),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Ảnh kết quả #${widget.index + 1}',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: [
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(
+                      child: Text('Kết quả (Zoom)',
+                          style: TextStyle(fontSize: 12)),
+                    ),
+                    selected: !_compareMode,
+                    onSelected: (_) => setState(() => _compareMode = false),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(
+                      child: Text('So sánh Trước/Sau',
+                          style: TextStyle(fontSize: 12)),
+                    ),
+                    selected: _compareMode,
+                    onSelected: (_) => setState(() => _compareMode = true),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.maxFinite,
+            height: MediaQuery.of(context).size.height * 0.52,
+            child: _compareMode
+                ? _BeforeAfterCompareView(
+                    originalFile: widget.item.file,
+                    resultBytes: resultBytes,
+                  )
+                : InteractiveViewer(
+                    child: Image.memory(resultBytes, fit: BoxFit.contain),
+                  ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 44,
+                    child: ElevatedButton.icon(
+                      onPressed: _downloading
+                          ? null
+                          : () async {
+                              setState(() => _downloading = true);
+                              await widget.onDownload();
+                              if (mounted) {
+                                setState(() => _downloading = false);
+                              }
+                            },
+                      icon: _downloading
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.download, color: Colors.white),
+                      label: const Text(
+                        'Tải về máy',
+                        style: TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w600),
+                      ),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF6C5CE7),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: SizedBox(
+                    height: 44,
+                    child: OutlinedButton.icon(
+                      onPressed: _sharing
+                          ? null
+                          : () async {
+                              setState(() => _sharing = true);
+                              await widget.onShare();
+                              if (mounted) {
+                                setState(() => _sharing = false);
+                              }
+                            },
+                      icon: _sharing
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.share, color: Colors.white),
+                      label: const Text(
+                        'Chia sẻ',
+                        style: TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.w600),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        side: const BorderSide(color: Colors.white24),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PresetNameDialog extends StatefulWidget {
+  final String initialName;
+  const _PresetNameDialog({required this.initialName});
+
+  @override
+  State<_PresetNameDialog> createState() => _PresetNameDialogState();
+}
+
+class _PresetNameDialogState extends State<_PresetNameDialog> {
+  late final TextEditingController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: const Color(0xFF1A1D24),
+      title: const Text('Lưu khuôn mặt mẫu'),
+      content: TextField(
+        controller: _ctrl,
+        autofocus: true,
+        textInputAction: TextInputAction.done,
+        onSubmitted: (v) => Navigator.of(context).pop(v),
+        decoration: InputDecoration(
+          labelText: 'Tên mẫu',
+          filled: true,
+          fillColor: const Color(0xFF12151C),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Hủy'),
+        ),
+        ElevatedButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: const Color(0xFF6C5CE7),
+          ),
+          child: const Text('Lưu', style: TextStyle(color: Colors.white)),
+        ),
+      ],
+    );
+  }
+}
+
+class _BatchSettingsBottomSheet extends StatefulWidget {
+  final String albumName;
+  final bool autoRetry;
+  final bool keepScreenOn;
+  final bool notifyOnDone;
+  final SaveFolderMode folderMode;
+  final String customFolderName;
+  final String Function(String raw) sanitizeFolder;
+  final void Function({
+    required bool autoRetry,
+    required bool keepScreenOn,
+    required bool notifyOnDone,
+    required SaveFolderMode folderMode,
+    required String customFolderName,
+  }) onChanged;
+
+  const _BatchSettingsBottomSheet({
+    required this.albumName,
+    required this.autoRetry,
+    required this.keepScreenOn,
+    required this.notifyOnDone,
+    required this.folderMode,
+    required this.customFolderName,
+    required this.sanitizeFolder,
+    required this.onChanged,
+  });
+
+  @override
+  State<_BatchSettingsBottomSheet> createState() =>
+      _BatchSettingsBottomSheetState();
+}
+
+class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
+  late bool _autoRetry;
+  late bool _keepScreenOn;
+  late bool _notifyOnDone;
+  late SaveFolderMode _folderMode;
+  late final TextEditingController _folderCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _autoRetry = widget.autoRetry;
+    _keepScreenOn = widget.keepScreenOn;
+    _notifyOnDone = widget.notifyOnDone;
+    _folderMode = widget.folderMode;
+    _folderCtrl = TextEditingController(text: widget.customFolderName);
+  }
+
+  @override
+  void dispose() {
+    _folderCtrl.dispose();
+    super.dispose();
+  }
+
+  void _emit() {
+    widget.onChanged(
+      autoRetry: _autoRetry,
+      keepScreenOn: _keepScreenOn,
+      notifyOnDone: _notifyOnDone,
+      folderMode: _folderMode,
+      customFolderName: _folderCtrl.text,
+    );
+  }
+
+  String _previewPath() {
+    switch (_folderMode) {
+      case SaveFolderMode.defaultRoot:
+        return widget.albumName;
+      case SaveFolderMode.byDate:
+        final now = DateTime.now();
+        final m = now.month.toString().padLeft(2, '0');
+        final d = now.day.toString().padLeft(2, '0');
+        return '${widget.albumName}/${now.year}-$m-$d';
+      case SaveFolderMode.custom:
+        final clean = widget.sanitizeFolder(_folderCtrl.text);
+        return clean.isEmpty ? widget.albumName : '${widget.albumName}/$clean';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white24,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              const Text(
+                'Cài đặt chạy batch & thư mục lưu',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Tự động thử lại khi lỗi mạng / web quá tải',
+                  style: TextStyle(fontSize: 14),
+                ),
+                subtitle: const Text(
+                  'Thử lại tối đa 2 lần trước khi báo lỗi',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+                activeColor: const Color(0xFF6C5CE7),
+                value: _autoRetry,
+                onChanged: (v) {
+                  setState(() => _autoRetry = v);
+                  _emit();
+                },
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Giữ màn hình luôn sáng khi đang chạy',
+                  style: TextStyle(fontSize: 14),
+                ),
+                subtitle: const Text(
+                  'Hạn chế Android tạm dừng WebView giữa chừng',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+                activeColor: const Color(0xFF6C5CE7),
+                value: _keepScreenOn,
+                onChanged: (v) {
+                  setState(() => _keepScreenOn = v);
+                  _emit();
+                },
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
+                  'Rung & thông báo khi chạy xong',
+                  style: TextStyle(fontSize: 14),
+                ),
+                activeColor: const Color(0xFF6C5CE7),
+                value: _notifyOnDone,
+                onChanged: (v) {
+                  setState(() => _notifyOnDone = v);
+                  _emit();
+                },
+              ),
+              const Divider(color: Colors.white12),
+              const SizedBox(height: 6),
+              const Text(
+                'Thư mục lưu ảnh kết quả',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Mặc định'),
+                    selected: _folderMode == SaveFolderMode.defaultRoot,
+                    onSelected: (_) {
+                      setState(() => _folderMode = SaveFolderMode.defaultRoot);
+                      _emit();
+                    },
+                  ),
+                  ChoiceChip(
+                    label: const Text('Theo ngày'),
+                    selected: _folderMode == SaveFolderMode.byDate,
+                    onSelected: (_) {
+                      setState(() => _folderMode = SaveFolderMode.byDate);
+                      _emit();
+                    },
+                  ),
+                  ChoiceChip(
+                    label: const Text('Tùy chỉnh'),
+                    selected: _folderMode == SaveFolderMode.custom,
+                    onSelected: (_) {
+                      setState(() => _folderMode = SaveFolderMode.custom);
+                      _emit();
+                    },
+                  ),
+                ],
+              ),
+              if (_folderMode == SaveFolderMode.custom) ...[
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _folderCtrl,
+                  onChanged: (_) {
+                    setState(() {});
+                    _emit();
+                  },
+                  decoration: InputDecoration(
+                    labelText: 'Tên thư mục con (ví dụ: Bo_Anh_Bien)',
+                    filled: true,
+                    fillColor: const Color(0xFF1F242E),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1F242E),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.folder_outlined,
+                        size: 16, color: Color(0xFFA29BFE)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Pictures/${_previewPath()}',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white70, fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
         ),
