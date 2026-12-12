@@ -85,6 +85,7 @@ async function idbDelete(storeName, key) {
 const localState = {
   prefs: {
     maxBatchLimit: 100,
+    concurrency: 3,
     autoRetry: true,
     notifyOnDone: true,
     folderMode: 'defaultRoot',
@@ -1053,6 +1054,10 @@ function renderSettingsModal(st) {
   document.querySelectorAll('#limit-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.limit) === Number(prefs.maxBatchLimit));
   });
+  const activeConc = Number(prefs.concurrency || 3);
+  document.querySelectorAll('#concurrency-chips .chip').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.concurrency) === activeConc);
+  });
   document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.folder === prefs.folderMode);
   });
@@ -1834,6 +1839,9 @@ $('btn-stop').onclick = () => {
 // Settings
 document.querySelectorAll('#limit-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ maxBatchLimit: Number(btn.dataset.limit) });
+});
+document.querySelectorAll('#concurrency-chips .chip').forEach((btn) => {
+  btn.onclick = () => savePrefsPatch({ concurrency: Number(btn.dataset.concurrency) });
 });
 document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ folderMode: btn.dataset.folder });

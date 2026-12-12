@@ -12,7 +12,7 @@
       <div class="brand-badge">FS</div>
       <div>
         <h1>FaceSwap Auto</h1>
-        <p class="subtitle">Phiên bản Web v2.3 • đồng bộ với App</p>
+        <p class="subtitle">Phiên bản Web v2.4 • đồng bộ với App</p>
       </div>
     </div>
 
@@ -162,10 +162,19 @@
           </div>
         </div>
 
+        <div class="field-group">
+          <label class="field-label">Số ảnh xử lý cùng lúc (song song)</label>
+          <div id="concurrency-chips" class="chip-group">
+            <button class="chip" data-concurrency="1">1 ảnh (ổn định nhất)</button>
+            <button class="chip" data-concurrency="2">2 ảnh cùng lúc</button>
+            <button class="chip" data-concurrency="3">3 ảnh cùng lúc (nhanh)</button>
+          </div>
+        </div>
+
         <label class="switch-row">
           <div>
             <div>Tự động thử lại khi lỗi mạng / web quá tải</div>
-            <small>Thử lại tối đa 2 lần trước khi báo lỗi</small>
+            <small>Thử lại tối đa 3 lần trước khi báo lỗi</small>
           </div>
           <input id="pref-auto-retry" type="checkbox" />
         </label>

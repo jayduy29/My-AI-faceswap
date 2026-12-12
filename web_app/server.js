@@ -28,6 +28,7 @@ for (const dir of [DATA_DIR, UPLOAD_DIR, PRESET_DIR, OUTPUT_DIR]) {
 // ---------------------------------------------------------------------------
 const defaultPrefs = {
   maxBatchLimit: 100, // 0 = không giới hạn
+  concurrency: 3, // 1 | 2 | 3 ảnh xử lý cùng lúc
   autoRetry: true,
   notifyOnDone: true,
   folderMode: 'defaultRoot', // defaultRoot | byDate | custom
@@ -159,7 +160,11 @@ function formatEta() {
   if (itemDurationMs.length === 0) return 'Đang ước tính thời gian...';
   const avgMs =
     itemDurationMs.reduce((a, b) => a + b, 0) / itemDurationMs.length;
-  const estSec = Math.max(1, Math.min(36000, Math.round((avgMs * remaining) / 1000)));
+  const activeWorkers = Math.max(1, Math.min(Number(prefs.concurrency || 1), remaining));
+  const estSec = Math.max(
+    1,
+    Math.min(36000, Math.round((avgMs * remaining) / activeWorkers / 1000))
+  );
   if (estSec < 60) return `Còn ~${estSec}s`;
   const mins = Math.floor(estSec / 60);
   const secs = estSec % 60;
@@ -304,8 +309,8 @@ async function ensureBrowser({ headless = true } = {}) {
 
 let lastPageLoadAt = 0;
 
-async function loadFreshPage() {
-  const page = await ensureBrowser({ headless: browserHeadless });
+async function loadFreshPage(targetPage = null) {
+  const page = targetPage || (await ensureBrowser({ headless: browserHeadless }));
   try {
     await page.evaluate(() => {
       Object.keys(localStorage).forEach((k) => {
@@ -326,8 +331,11 @@ async function loadFreshPage() {
       { timeout: 12000 }
     )
     .catch(() => {});
-  lastPageLoadAt = Date.now();
+  if (!targetPage || targetPage === browserPage) {
+    lastPageLoadAt = Date.now();
+  }
   await page.waitForTimeout(1500);
+  return page;
 }
 
 const ACCOUNT_JS_HELPERS = `
@@ -1364,13 +1372,59 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
   statusLog = 'Đang khởi động trình duyệt tự động...';
   broadcastState();
 
-  let needPageReload = true;
-  let needSourceUpload = true;
   let hitLimitOrAuth = false;
+  let limitMessage = null;
   const exhaustedAccountKeys = new Set();
   const accountCheckRef = { checkedAllOnce: false };
+  let accountSwitchPromise = null;
   const pendingSaves = [];
-  const maxAttempts = prefs.autoRetry ? 3 : 1;
+  const maxAttempts = prefs.autoRetry ? 4 : 1;
+  const concurrency = Math.max(1, Math.min(3, Number(prefs.concurrency || 1), indicesToRun.length));
+
+  const isPermanentImageError = (msg) => {
+    const l = String(msg || '').toLowerCase();
+    return (
+      l.includes('no face') ||
+      l.includes('face not') ||
+      l.includes('cannot detect') ||
+      l.includes('nsfw') ||
+      l.includes('porn') ||
+      l.includes('illegal') ||
+      l.includes('violat') ||
+      l.includes('inappropriate')
+    );
+  };
+
+  // Xếp hàng bấm Start giãn cách 3.5s giữa các luồng để AI xử lý song song 3 ảnh mà không bị "request repeated"
+  let submitQueueTail = Promise.resolve();
+  let lastSubmitAt = 0;
+  const runInSubmitSlot = (fn) => {
+    const next = submitQueueTail.then(async () => {
+      if (cancelRequested || hitLimitOrAuth) return null;
+      const elapsed = Date.now() - lastSubmitAt;
+      if (lastSubmitAt > 0 && elapsed < 3500) {
+        await new Promise((r) => setTimeout(r, 3500 - elapsed));
+      }
+      if (cancelRequested || hitLimitOrAuth) return null;
+      const res = await fn();
+      lastSubmitAt = Date.now();
+      return res;
+    });
+    submitQueueTail = next.catch(() => {});
+    return next;
+  };
+
+  const trySharedAccountSwitch = async () => {
+    if (!accountSwitchPromise) {
+      accountSwitchPromise = tryAutoSwitchAccountForBatch(
+        exhaustedAccountKeys,
+        accountCheckRef
+      ).finally(() => {
+        accountSwitchPromise = null;
+      });
+    }
+    return accountSwitchPromise;
+  };
 
   const downloadAndSave = async (itemIdx, resultImgUrl, itemStart) => {
     let dlErr = null;
@@ -1407,247 +1461,263 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
     broadcastState();
   };
 
+  const extraPages = [];
   try {
-    const page = await ensureBrowser({ headless: browserHeadless });
-    let swapsSinceReload = 0;
-    let lastSwapDoneAt = 0;
-
-    for (let pos = 0; pos < indicesToRun.length; pos++) {
-      const i = indicesToRun[pos];
-      if (cancelRequested) break;
-
-      const itemStart = Date.now();
-      let itemDispatched = false;
-      let finalError = null;
-      targets[i].status = 'processing';
-      targets[i].errorMessage = null;
-      broadcastState();
-
-      // Chủ động tải lại trang định kỳ (sau mỗi 8 ảnh hoặc quá 5 phút) để làm mới CSRF token, tránh lỗi "page has expired"
-      if (swapsSinceReload >= 8 || (lastPageLoadAt > 0 && Date.now() - lastPageLoadAt > 5 * 60 * 1000)) {
-        needPageReload = true;
-      }
-
-      let attempt = 0;
-      let expiredRetries = 0;
-      while (attempt < maxAttempts) {
-        if (cancelRequested) break;
-        let shouldRetry = false;
-        let freeRetry = false;
-        let customDelaySec = 0;
-        let attemptError = null;
-
-        // Nghỉ nhịp tối thiểu 2.5s giữa 2 ảnh liên tiếp để tránh server aifaceswap báo "request repeated"
-        if (!needPageReload && lastSwapDoneAt > 0) {
-          const elapsed = Date.now() - lastSwapDoneAt;
-          if (elapsed < 2500) {
-            await new Promise((r) => setTimeout(r, 2500 - elapsed));
-            if (cancelRequested) break;
-          }
-        }
-
-        statusLog = needPageReload
-          ? `Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${targets.length}...`
-          : `Đang chuẩn bị ảnh ${i + 1}/${targets.length}...`;
-        broadcastState();
-
-        try {
-          if (needPageReload) {
-            await loadFreshPage();
-            if (cancelRequested) break;
-            needPageReload = false;
-            needSourceUpload = true;
-            swapsSinceReload = 0;
-          }
-
-          statusLog = `Đang nạp ảnh ${i + 1}/${targets.length} lên web...`;
-          broadcastState();
-
-          const startRes = await injectAndStartSwap(page, {
-            targetPath: targets[i].path,
-            sourcePath: sourceFace.path,
-            forceUploadSource: needSourceUpload,
-          });
-          if (cancelRequested) break;
-
-          if (!startRes.ok) {
-            attemptError = `${startRes.code || 'ERR'}: ${startRes.message || 'Không rõ lỗi'}`;
-            needPageReload = true;
-            shouldRetry = true;
-          } else {
-            needSourceUpload = false;
-            const prevUrl = String(startRes.prevUrl || '');
-            statusLog = `AI đang xử lý ảnh ${i + 1}/${targets.length}...`;
-            broadcastState();
-
-            let resultImgUrl = null;
-            let pollError = null;
-            let sawTransition = prevUrl.length === 0;
-
-            for (let sec = 0; sec < 90; sec++) {
-              await new Promise((r) => setTimeout(r, 1000));
-              if (cancelRequested) break;
-
-              const poll = await pollSwapStatus(page, prevUrl, prefs.autoUseCredits);
-              const st = String(poll.status || 'RUNNING');
-
-              if (st === 'NEED_LOGIN' || st === 'OUT_OF_CREDITS') {
-                const switched = await tryAutoSwitchAccountForBatch(
-                  exhaustedAccountKeys,
-                  accountCheckRef
-                );
-                if (cancelRequested) break;
-                if (switched) {
-                  needPageReload = true;
-                  needSourceUpload = true;
-                  freeRetry = true;
-                  shouldRetry = true;
-                  break;
-                }
-                if (st === 'NEED_LOGIN') {
-                  pollError = 'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản để tiếp tục.';
-                  hitNeedLogin = true;
-                } else {
-                  pollError =
-                    prefs.autoSwitchAccount && savedAccounts.length > 1
-                      ? 'Tất cả tài khoản đã lưu đều hết credits.'
-                      : 'Tài khoản đã hết credits. Mở mục Tài khoản để nhận điểm hoặc chuyển tài khoản.';
-                  hitNeedLogin = false;
-                }
-                hitLimitOrAuth = true;
-                break;
-              } else if (st === 'CREDIT_CONFIRM') {
-                pollError =
-                  'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản.';
-                hitLimitOrAuth = true;
-                break;
-              } else if (st === 'PAGE_EXPIRED') {
-                pollError = 'Phiên trang đã hết hạn (page has expired) — đang tải lại trang...';
-                needPageReload = true;
-                needSourceUpload = true;
-                shouldRetry = true;
-                customDelaySec = 2;
-                if (expiredRetries < 2) {
-                  expiredRetries++;
-                  freeRetry = true;
-                }
-                break;
-              } else if (st === 'REQUEST_REPEATED' || st === 'OVERLOADED') {
-                pollError = `Web tạm chặn lặp yêu cầu (${poll.message || 'request repeated'}) — đang chờ và thử lại...`;
-                needPageReload = true;
-                needSourceUpload = true;
-                shouldRetry = true;
-                customDelaySec = attempt === 0 ? 6 : 10;
-                break;
-              } else if (st === 'SWAL' || st === 'ERROR') {
-                pollError = String(poll.message || 'Lỗi từ trang web');
-                needPageReload = true;
-                shouldRetry = true;
-                customDelaySec = 4;
-                break;
-              } else if (st === 'RESULT_VISIBLE') {
-                const foundUrl = String(poll.url || '');
-                if (foundUrl && (poll.isNew || sawTransition)) {
-                  resultImgUrl = foundUrl;
-                  break;
-                }
-              } else {
-                if (poll.wrapperVisible === false) sawTransition = true;
-                if (poll.progress) {
-                  statusLog = `Ảnh ${i + 1}/${targets.length}: ${poll.progress}`;
-                  broadcastState();
-                }
-              }
-            }
-
-            if (cancelRequested) break;
-            if (hitLimitOrAuth) {
-              finalError = pollError;
-              break;
-            }
-
-            if (resultImgUrl) {
-              swapsSinceReload++;
-              lastSwapDoneAt = Date.now();
-              // aifaceswap.io dùng token/Turnstile dùng 1 lần — luôn tải lại trang cho ảnh sau để không bao giờ gặp "The page has expired"
-              needPageReload = true;
-              needSourceUpload = true;
-              if (pendingSaves.length >= 3) {
-                await pendingSaves.shift();
-              }
-              pendingSaves.push(downloadAndSave(i, resultImgUrl, itemStart));
-              itemDispatched = true;
-              break;
-            } else if (pollError) {
-              attemptError = pollError;
-            } else if (!freeRetry) {
-              attemptError = `Quá thời gian chờ (90s) ở ảnh ${i + 1}`;
-              needPageReload = true;
-              shouldRetry = true;
-            }
-          }
-        } catch (e) {
-          if (cancelRequested) break;
-          attemptError = `Lỗi ngoại lệ: ${e.message}`;
-          needPageReload = true;
-          shouldRetry = true;
-        }
-
-        if (cancelRequested) break;
-        if (freeRetry && shouldRetry) {
-          if (customDelaySec > 0) {
-            statusLog = attemptError || `Đang làm mới trang cho ảnh ${i + 1}...`;
-            broadcastState();
-            for (let w = 0; w < customDelaySec && !cancelRequested; w++) {
-              await new Promise((r) => setTimeout(r, 1000));
-            }
-          }
-          continue;
-        }
-
-        if (shouldRetry && attempt + 1 < maxAttempts) {
-          const delaySec = customDelaySec || (attempt === 0 ? 4 : 7);
-          statusLog = `${attemptError || `Ảnh ${i + 1} gặp lỗi tạm thời`} (thử lại ${attempt + 1}/${maxAttempts - 1} sau ${delaySec}s)...`;
-          broadcastState();
-          for (let w = 0; w < delaySec && !cancelRequested; w++) {
-            await new Promise((r) => setTimeout(r, 1000));
-          }
-          attempt++;
-        } else {
-          finalError = attemptError;
-          break;
-        }
-      }
-
-      if (cancelRequested) {
-        if (!itemDispatched && targets[i].status === 'processing') {
-          targets[i].status = 'waiting';
-        }
-        break;
-      }
-
-      if (!itemDispatched) {
-        targets[i].status = 'error';
-        targets[i].errorMessage = finalError || 'Lỗi không rõ nguyên nhân';
-        statusLog = targets[i].errorMessage;
-        if (!hitLimitOrAuth) runProcessedCount++;
-        broadcastState();
-        if (hitLimitOrAuth) break;
-      }
+    const primaryPage = await ensureBrowser({ headless: browserHeadless });
+    const workerPages = [primaryPage];
+    for (let w = 1; w < concurrency; w++) {
+      const p = await browserContext.newPage();
+      extraPages.push(p);
+      workerPages.push(p);
     }
 
-    const savedLimitLog = hitLimitOrAuth ? statusLog : null;
+    let nextQueuePos = 0;
+    const activeItems = new Set();
+
+    const updateActiveStatus = (fallbackMsg) => {
+      if (activeItems.size > 1) {
+        const nums = [...activeItems].sort((a, b) => a - b).map((n) => `#${n + 1}`).join(', ');
+        statusLog = `Đang xử lý song song ${activeItems.size} ảnh (${nums})...`;
+      } else if (fallbackMsg) {
+        statusLog = fallbackMsg;
+      }
+      broadcastState();
+    };
+
+    const runWorker = async (workerIdx, page) => {
+      let needPageReload = true;
+      let needSourceUpload = true;
+
+      while (!cancelRequested && !hitLimitOrAuth) {
+        if (nextQueuePos >= indicesToRun.length) break;
+        const i = indicesToRun[nextQueuePos++];
+
+        const itemStart = Date.now();
+        let itemDispatched = false;
+        let finalError = null;
+        activeItems.add(i);
+        targets[i].status = 'processing';
+        targets[i].errorMessage = null;
+        updateActiveStatus(`Đang chuẩn bị ảnh ${i + 1}/${targets.length}...`);
+
+        let attempt = 0;
+        let expiredRetries = 0;
+        while (attempt < maxAttempts) {
+          if (cancelRequested || hitLimitOrAuth) break;
+          let shouldRetry = false;
+          let freeRetry = false;
+          let customDelaySec = 0;
+          let attemptError = null;
+
+          try {
+            if (needPageReload) {
+              updateActiveStatus(`Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${targets.length}...`);
+              await loadFreshPage(page);
+              if (cancelRequested || hitLimitOrAuth) break;
+              needPageReload = false;
+              needSourceUpload = true;
+            }
+
+            updateActiveStatus(`Đang nạp ảnh ${i + 1}/${targets.length} lên web...`);
+
+            const startRes = await runInSubmitSlot(() =>
+              injectAndStartSwap(page, {
+                targetPath: targets[i].path,
+                sourcePath: sourceFace.path,
+                forceUploadSource: needSourceUpload,
+              })
+            );
+            if (!startRes || cancelRequested || hitLimitOrAuth) break;
+
+            if (!startRes.ok) {
+              attemptError = `${startRes.code || 'ERR'}: ${startRes.message || 'Không rõ lỗi'}`;
+              needPageReload = true;
+              shouldRetry = true;
+            } else {
+              needSourceUpload = false;
+              const prevUrl = String(startRes.prevUrl || '');
+              updateActiveStatus(`AI đang xử lý ảnh ${i + 1}/${targets.length}...`);
+
+              let resultImgUrl = null;
+              let pollError = null;
+              let sawTransition = prevUrl.length === 0;
+
+              for (let sec = 0; sec < 120; sec++) {
+                await new Promise((r) => setTimeout(r, 1000));
+                if (cancelRequested || hitLimitOrAuth) break;
+
+                const poll = await pollSwapStatus(page, prevUrl, prefs.autoUseCredits);
+                const st = String(poll.status || 'RUNNING');
+
+                if (st === 'NEED_LOGIN' || st === 'OUT_OF_CREDITS') {
+                  const switched = await trySharedAccountSwitch();
+                  if (cancelRequested) break;
+                  if (switched) {
+                    needPageReload = true;
+                    needSourceUpload = true;
+                    freeRetry = true;
+                    shouldRetry = true;
+                    break;
+                  }
+                  if (st === 'NEED_LOGIN') {
+                    pollError = 'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản để tiếp tục.';
+                    hitNeedLogin = true;
+                  } else {
+                    pollError =
+                      prefs.autoSwitchAccount && savedAccounts.length > 1
+                        ? 'Tất cả tài khoản đã lưu đều hết credits.'
+                        : 'Tài khoản đã hết credits. Mở mục Tài khoản để nhận điểm hoặc chuyển tài khoản.';
+                    hitNeedLogin = false;
+                  }
+                  hitLimitOrAuth = true;
+                  limitMessage = pollError;
+                  break;
+                } else if (st === 'CREDIT_CONFIRM') {
+                  pollError =
+                    'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản.';
+                  hitLimitOrAuth = true;
+                  limitMessage = pollError;
+                  break;
+                } else if (st === 'PAGE_EXPIRED') {
+                  pollError = 'Phiên trang đã hết hạn (page has expired) — đang tải lại trang...';
+                  needPageReload = true;
+                  needSourceUpload = true;
+                  shouldRetry = true;
+                  customDelaySec = 2;
+                  if (expiredRetries < 2) {
+                    expiredRetries++;
+                    freeRetry = true;
+                  }
+                  break;
+                } else if (st === 'REQUEST_REPEATED' || st === 'OVERLOADED') {
+                  pollError = `Web tạm bận (${poll.message || 'request repeated'}) — đang chờ và thử lại...`;
+                  needPageReload = true;
+                  needSourceUpload = true;
+                  shouldRetry = true;
+                  customDelaySec = attempt === 0 ? 6 : 10;
+                  break;
+                } else if (st === 'SWAL' || st === 'ERROR') {
+                  pollError = String(poll.message || 'Lỗi từ trang web');
+                  needPageReload = true;
+                  if (!isPermanentImageError(pollError)) {
+                    shouldRetry = true;
+                    customDelaySec = 4;
+                  }
+                  break;
+                } else if (st === 'RESULT_VISIBLE') {
+                  const foundUrl = String(poll.url || '');
+                  if (foundUrl && (poll.isNew || sawTransition)) {
+                    resultImgUrl = foundUrl;
+                    break;
+                  }
+                } else {
+                  if (poll.wrapperVisible === false) sawTransition = true;
+                  if (poll.progress && activeItems.size <= 1) {
+                    statusLog = `Ảnh ${i + 1}/${targets.length}: ${poll.progress}`;
+                    broadcastState();
+                  }
+                }
+              }
+
+              if (cancelRequested) break;
+              if (hitLimitOrAuth) {
+                finalError = pollError || limitMessage;
+                break;
+              }
+
+              if (resultImgUrl) {
+                // aifaceswap.io dùng token/Turnstile dùng 1 lần — luôn tải lại trang cho ảnh sau
+                needPageReload = true;
+                needSourceUpload = true;
+                const saveTask = downloadAndSave(i, resultImgUrl, itemStart);
+                pendingSaves.push(saveTask);
+                itemDispatched = true;
+                break;
+              } else if (pollError) {
+                attemptError = pollError;
+              } else if (!freeRetry) {
+                attemptError = `Quá thời gian chờ (120s) ở ảnh ${i + 1}`;
+                needPageReload = true;
+                shouldRetry = true;
+              }
+            }
+          } catch (e) {
+            if (cancelRequested || hitLimitOrAuth) break;
+            attemptError = `Lỗi ngoại lệ: ${e.message}`;
+            needPageReload = true;
+            shouldRetry = true;
+          }
+
+          if (cancelRequested || hitLimitOrAuth) break;
+          if (freeRetry && shouldRetry) {
+            if (customDelaySec > 0) {
+              for (let w = 0; w < customDelaySec && !cancelRequested && !hitLimitOrAuth; w++) {
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+            }
+            continue;
+          }
+
+          if (shouldRetry && attempt + 1 < maxAttempts) {
+            const delaySec = customDelaySec || (attempt === 0 ? 4 : 7);
+            updateActiveStatus(
+              `${attemptError || `Ảnh ${i + 1} gặp lỗi tạm thời`} (thử lại ${attempt + 1}/${maxAttempts - 1} sau ${delaySec}s)...`
+            );
+            for (let w = 0; w < delaySec && !cancelRequested && !hitLimitOrAuth; w++) {
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+            attempt++;
+          } else {
+            finalError = attemptError;
+            break;
+          }
+        }
+
+        activeItems.delete(i);
+
+        if (cancelRequested) {
+          if (!itemDispatched && targets[i].status === 'processing') {
+            targets[i].status = 'waiting';
+          }
+          break;
+        }
+
+        if (!itemDispatched) {
+          if (hitLimitOrAuth && !finalError) {
+            targets[i].status = 'waiting';
+          } else {
+            targets[i].status = 'error';
+            targets[i].errorMessage = finalError || 'Lỗi không rõ nguyên nhân';
+            if (!hitLimitOrAuth) runProcessedCount++;
+          }
+          broadcastState();
+          if (hitLimitOrAuth) break;
+        }
+      }
+    };
+
+    statusLog =
+      concurrency > 1
+        ? `Khởi chạy ${concurrency} luồng xử lý song song cho ${indicesToRun.length} ảnh...`
+        : `Bắt đầu xử lý ${indicesToRun.length} ảnh...`;
+    broadcastState();
+
+    await Promise.all(workerPages.map((p, idx) => runWorker(idx, p)));
+
     if (pendingSaves.length > 0) {
-      statusLog = `Đang hoàn tất tải & lưu ${pendingSaves.length} ảnh cuối...`;
+      statusLog = `Đang hoàn tất tải & lưu ảnh cuối...`;
       broadcastState();
       await Promise.all(pendingSaves);
     }
-    if (savedLimitLog) {
-      statusLog = savedLimitLog;
+    if (hitLimitOrAuth && limitMessage) {
+      statusLog = limitMessage;
     }
   } catch (e) {
     statusLog = `Lỗi: ${e.message}`;
   } finally {
+    for (const ep of extraPages) {
+      await ep.close().catch(() => {});
+    }
     isRunning = false;
     const done = targets.filter((t) => t.status === 'done').length;
     if (!hitLimitOrAuth && !statusLog.startsWith('Lỗi:')) {
@@ -1881,6 +1951,9 @@ app.post('/api/prefs', async (req, res) => {
   const b = req.body || {};
   if (typeof b.maxBatchLimit === 'number' && b.maxBatchLimit >= 0) {
     prefs.maxBatchLimit = Math.floor(b.maxBatchLimit);
+  }
+  if (typeof b.concurrency === 'number' && b.concurrency >= 1 && b.concurrency <= 3) {
+    prefs.concurrency = Math.floor(b.concurrency);
   }
   if (typeof b.autoRetry === 'boolean') prefs.autoRetry = b.autoRetry;
   if (typeof b.notifyOnDone === 'boolean') prefs.notifyOnDone = b.notifyOnDone;

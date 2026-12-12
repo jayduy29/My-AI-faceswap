@@ -267,6 +267,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   List<FacePreset> _facePresets = [];
   String? _selectedPresetId;
   int _maxBatchLimit = 100; // 0 = không giới hạn
+  int _concurrency = 3; // 1 | 2 | 3 ảnh xử lý cùng lúc
   bool _autoRetry = true;
   bool _keepScreenOn = true;
   bool _notifyOnDone = true;
@@ -342,6 +343,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     _maxBatchLimit = parsed;
                   }
                 }
+                if (decoded.containsKey('concurrency')) {
+                  final rawConc = decoded['concurrency'];
+                  final parsed = rawConc is int
+                      ? rawConc
+                      : int.tryParse(rawConc.toString());
+                  if (parsed != null && parsed >= 1 && parsed <= 3) {
+                    _concurrency = parsed;
+                  }
+                }
                 if (decoded.containsKey('autoRetry')) {
                   _autoRetry = decoded['autoRetry'] != false;
                 }
@@ -381,6 +391,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       final prefsFile = File('$dir/app_prefs.json');
       await prefsFile.writeAsString(jsonEncode({
         'maxBatchLimit': _maxBatchLimit,
+        'concurrency': _concurrency,
         'autoRetry': _autoRetry,
         'keepScreenOn': _keepScreenOn,
         'notifyOnDone': _notifyOnDone,
@@ -1023,7 +1034,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     if (_itemDurationMs.isEmpty) return 'Đang ước tính thời gian...';
     final int totalMs = _itemDurationMs.reduce((a, b) => a + b);
     final int avgMs = (totalMs / _itemDurationMs.length).round();
-    final int estSec = ((avgMs * remainingInRun) / 1000).round().clamp(1, 36000);
+    final int activeWorkers =
+        _concurrency.clamp(1, remainingInRun > 0 ? remainingInRun : 1);
+    final int estSec = ((avgMs * remainingInRun) / activeWorkers / 1000)
+        .round()
+        .clamp(1, 36000);
     if (estSec < 60) {
       return 'Còn ~${estSec}s';
     }
@@ -2031,6 +2046,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       builder: (_) => _BatchSettingsBottomSheet(
         albumName: _albumName,
         maxBatchLimit: _maxBatchLimit,
+        concurrency: _concurrency,
         autoRetry: _autoRetry,
         keepScreenOn: _keepScreenOn,
         notifyOnDone: _notifyOnDone,
@@ -2039,6 +2055,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         sanitizeFolder: _sanitizeFolderName,
         onChanged: ({
           required int maxBatchLimit,
+          required int concurrency,
           required bool autoRetry,
           required bool keepScreenOn,
           required bool notifyOnDone,
@@ -2047,6 +2064,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         }) {
           setState(() {
             _maxBatchLimit = maxBatchLimit;
+            _concurrency = concurrency;
             _autoRetry = autoRetry;
             _keepScreenOn = keepScreenOn;
             _notifyOnDone = notifyOnDone;
@@ -2159,6 +2177,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     required String sourceName,
     required String sourceMime,
     required bool forceUploadSource,
+    InAppWebViewController? controller,
   }) async {
     const String jsBody = """
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2347,8 +2366,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       }
     """;
 
+    final InAppWebViewController? activeCtrl = controller ?? _webController;
+    if (activeCtrl == null) {
+      return {'ok': false, 'code': 'NO_CONTROLLER', 'message': 'WebView chưa sẵn sàng'};
+    }
     final CallAsyncJavaScriptResult? res =
-        await _webController!.callAsyncJavaScript(
+        await activeCtrl.callAsyncJavaScript(
       functionBody: jsBody,
       arguments: {
         'targetB64': targetB64,
@@ -2383,10 +2406,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   Future<Map<String, dynamic>> _pollSwapStatus(
     String prevUrl, {
     required bool autoConfirmCredits,
+    InAppWebViewController? controller,
   }) async {
+    final InAppWebViewController? activeCtrl = controller ?? _webController;
+    if (activeCtrl == null) {
+      return {'status': 'RUNNING', 'progress': ''};
+    }
     final String safePrevUrl = jsonEncode(prevUrl);
     final String safeAutoConfirm = autoConfirmCredits ? 'true' : 'false';
-    final dynamic raw = await _webController!.evaluateJavascript(source: """
+    final dynamic raw = await activeCtrl.evaluateJavascript(source: """
       (function() {
         const prevUrl = $safePrevUrl;
         const autoConfirmCredits = $safeAutoConfirm;
@@ -2629,8 +2657,6 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       unawaited(_setKeepScreenOn(true));
     }
 
-    bool needPageReload = true;
-    bool needSourceUpload = true;
     bool hitLimitOrAuth = false;
     bool wasCancelledByUser = false;
     int runSucceeded = 0;
@@ -2707,373 +2733,483 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       });
     }
 
+    final List<HeadlessInAppWebView> extraHeadless = [];
+    String? limitMessage;
+
     try {
       final Uint8List sourceBytes = await _sourceFace!.readAsBytes();
       final _ImageFormat sourceFmt = _detectImageFormat(sourceBytes);
       final String sourceBase64 = base64Encode(sourceBytes);
-      final int maxAttempts = _autoRetry ? 3 : 1;
+      final int maxAttempts = _autoRetry ? 4 : 1;
+      final int workerCount =
+          _concurrency.clamp(1, min(3, indicesToRun.length));
 
-      Future<_PreparedTarget>? prefetchedNext;
-      int? prefetchedIdx;
-      int swapsSinceReload = 0;
-      DateTime? lastPageLoadedAt;
-      DateTime? lastSwapDoneAt;
+      bool isPermanentImageError(String msg) {
+        final l = msg.toLowerCase();
+        return l.contains('no face') ||
+            l.contains('face not') ||
+            l.contains('cannot detect') ||
+            l.contains('nsfw') ||
+            l.contains('porn') ||
+            l.contains('illegal') ||
+            l.contains('violat') ||
+            l.contains('inappropriate');
+      }
 
-      for (int pos = 0; pos < indicesToRun.length; pos++) {
-        final int i = indicesToRun[pos];
-        if (!mounted || !_isRunning) {
-          wasCancelledByUser = true;
-          break;
-        }
-
-        final DateTime itemStart = DateTime.now();
-        bool itemDispatched = false;
-        String? finalError;
-
-        setState(() {
-          _targets[i].status = ItemStatus.processing;
-          _targets[i].errorMessage = null;
-        });
-
-        // Chủ động tải lại trang định kỳ (mỗi 8 ảnh hoặc sau 5 phút) để làm mới CSRF token, tránh "page has expired"
-        if (swapsSinceReload >= 8 ||
-            (lastPageLoadedAt != null &&
-                DateTime.now().difference(lastPageLoadedAt).inMinutes >= 5)) {
-          needPageReload = true;
-        }
-
-        int attempt = 0;
-        int expiredRetries = 0;
-        while (attempt < maxAttempts) {
-          if (!mounted || !_isRunning) {
-            wasCancelledByUser = true;
-            break;
+      // Xếp hàng bấm Start giãn cách 3.5s giữa các luồng để AI xử lý song song 3 ảnh mà không bị "request repeated"
+      Future<void> submitChain = Future<void>.value();
+      DateTime? lastSubmitAt;
+      Future<T?> runInSubmitSlot<T>(Future<T> Function() fn) {
+        final Completer<T?> out = Completer<T?>();
+        submitChain = submitChain.then((_) async {
+          if (!mounted || !_isRunning || hitLimitOrAuth) {
+            out.complete(null);
+            return;
           }
-
-          bool shouldRetry = false;
-          bool freeRetry = false;
-          int customDelaySec = 0;
-          String? attemptError;
-
-          // Nghỉ nhịp tối thiểu 2.5s giữa 2 ảnh liên tiếp để tránh server báo "request repeated"
-          if (!needPageReload && lastSwapDoneAt != null) {
-            final int elapsedMs =
-                DateTime.now().difference(lastSwapDoneAt).inMilliseconds;
-            if (elapsedMs < 2500) {
-              await Future.delayed(Duration(milliseconds: 2500 - elapsedMs));
-              if (!mounted || !_isRunning) {
-                wasCancelledByUser = true;
-                break;
-              }
+          if (lastSubmitAt != null) {
+            final int elapsed =
+                DateTime.now().difference(lastSubmitAt!).inMilliseconds;
+            if (elapsed < 3500) {
+              await Future.delayed(Duration(milliseconds: 3500 - elapsed));
             }
           }
-
-          setState(() {
-            _statusLog = needPageReload
-                ? 'Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${_targets.length}...'
-                : 'Đang chuẩn bị ảnh ${i + 1}/${_targets.length}...';
-          });
-
+          if (!mounted || !_isRunning || hitLimitOrAuth) {
+            out.complete(null);
+            return;
+          }
           try {
-            if (needPageReload) {
-              await _loadFreshPage();
-              if (!mounted || !_isRunning) {
-                wasCancelledByUser = true;
-                break;
-              }
-              needPageReload = false;
-              needSourceUpload = true;
-              swapsSinceReload = 0;
-              lastPageLoadedAt = DateTime.now();
+            final T res = await fn();
+            lastSubmitAt = DateTime.now();
+            out.complete(res);
+          } catch (e, st) {
+            out.completeError(e, st);
+          }
+        });
+        return out.future;
+      }
+
+      Future<bool>? sharedSwitchFuture;
+      Future<bool> trySharedAccountSwitch() {
+        sharedSwitchFuture ??= _tryAutoSwitchAccountForBatch(
+          exhaustedAccountKeys,
+          checkedAllOnce: checkedAllAccountsOnce,
+          markCheckedAll: () => checkedAllAccountsOnce = true,
+        ).whenComplete(() {
+          sharedSwitchFuture = null;
+        });
+        return sharedSwitchFuture!;
+      }
+
+      // Tạo danh sách các luồng WebView: luồng 0 dùng WebView chính, luồng 1..2 dùng HeadlessInAppWebView
+      final List<Future<void> Function()> workerLoaders = [_loadFreshPage];
+      final List<InAppWebViewController> workerControllers = [_webController!];
+
+      for (int w = 1; w < workerCount; w++) {
+        final Completer<InAppWebViewController> created =
+            Completer<InAppWebViewController>();
+        Completer<void>? workerLoadCompleter;
+        final headless = HeadlessInAppWebView(
+          initialUrlRequest: URLRequest(url: WebUri(_targetUrl)),
+          initialSettings: InAppWebViewSettings(
+            javaScriptEnabled: true,
+            domStorageEnabled: true,
+            thirdPartyCookiesEnabled: true,
+            userAgent: _mobileUserAgent,
+          ),
+          onWebViewCreated: (ctrl) {
+            if (!created.isCompleted) created.complete(ctrl);
+          },
+          onLoadStop: (_, __) {
+            if (workerLoadCompleter != null &&
+                !workerLoadCompleter!.isCompleted) {
+              workerLoadCompleter!.complete();
             }
-
-            final _PreparedTarget prepared =
-                (prefetchedIdx == i && prefetchedNext != null)
-                    ? await prefetchedNext
-                    : await prepareTarget(_targets[i].file);
-            prefetchedNext = null;
-            prefetchedIdx = null;
-
-            if (!mounted || !_isRunning) {
-              wasCancelledByUser = true;
-              break;
+          },
+          onReceivedError: (_, __, ___) {
+            if (workerLoadCompleter != null &&
+                !workerLoadCompleter!.isCompleted) {
+              workerLoadCompleter!.complete();
             }
-
-            setState(() => _statusLog =
-                'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
-
-            final int tsNow = DateTime.now().millisecondsSinceEpoch;
-            final Map<String, dynamic> startRes = await _injectAndStartSwap(
-              targetB64: prepared.base64,
-              targetName: 'target_${i}_$tsNow.${prepared.fmt.ext}',
-              targetMime: prepared.fmt.mime,
-              sourceB64: needSourceUpload ? sourceBase64 : '',
-              sourceName: 'source_$tsNow.${sourceFmt.ext}',
-              sourceMime: sourceFmt.mime,
-              forceUploadSource: needSourceUpload,
+          },
+        );
+        extraHeadless.add(headless);
+        await headless.run();
+        try {
+          final InAppWebViewController ctrl =
+              await created.future.timeout(const Duration(seconds: 12));
+          workerControllers.add(ctrl);
+          workerLoaders.add(() async {
+            try {
+              await ctrl.evaluateJavascript(source: """
+                (function() {
+                  try {
+                    Object.keys(localStorage).forEach(function(k) {
+                      if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
+                    });
+                  } catch (_) {}
+                })();
+              """);
+            } catch (_) {}
+            workerLoadCompleter = Completer<void>();
+            await ctrl.loadUrl(
+              urlRequest: URLRequest(url: WebUri(_targetUrl)),
             );
+            try {
+              await workerLoadCompleter!.future
+                  .timeout(const Duration(seconds: 20));
+            } catch (_) {}
+            await Future.delayed(const Duration(milliseconds: 1200));
+          });
+        } catch (_) {
+          // Nếu máy yếu không tạo kịp WebView phụ thì vẫn chạy tiếp với các luồng đã tạo
+        }
+      }
 
-            if (!mounted || !_isRunning) {
-              wasCancelledByUser = true;
+      int nextQueuePos = 0;
+      final Set<int> activeItems = {};
+
+      void updateActiveStatus(String fallbackMsg) {
+        if (!mounted) return;
+        setState(() {
+          if (activeItems.length > 1) {
+            final sorted = activeItems.toList()..sort();
+            final nums = sorted.map((n) => '#${n + 1}').join(', ');
+            _statusLog =
+                'Đang xử lý song song ${activeItems.length} ảnh ($nums)...';
+          } else {
+            _statusLog = fallbackMsg;
+          }
+        });
+      }
+
+      Future<void> runWorker(int workerIdx) async {
+        final InAppWebViewController ctrl = workerControllers[workerIdx];
+        final Future<void> Function() reloadWorkerPage =
+            workerLoaders[workerIdx];
+        bool workerNeedReload = true;
+        bool workerNeedSource = true;
+
+        while (mounted && _isRunning && !hitLimitOrAuth) {
+          if (nextQueuePos >= indicesToRun.length) break;
+          final int i = indicesToRun[nextQueuePos++];
+
+          final DateTime itemStart = DateTime.now();
+          bool itemDispatched = false;
+          String? finalError;
+
+          activeItems.add(i);
+          if (mounted) {
+            setState(() {
+              _targets[i].status = ItemStatus.processing;
+              _targets[i].errorMessage = null;
+            });
+          }
+          updateActiveStatus(
+              'Đang chuẩn bị ảnh ${i + 1}/${_targets.length}...');
+
+          int attempt = 0;
+          int expiredRetries = 0;
+          while (attempt < maxAttempts) {
+            if (!mounted || !_isRunning || hitLimitOrAuth) {
+              if (!hitLimitOrAuth) wasCancelledByUser = true;
               break;
             }
 
-            if (startRes['ok'] != true) {
-              final String errCode = (startRes['code'] ?? 'ERR').toString();
-              if (errCode == 'NEED_SOURCE_REUPLOAD' && !needSourceUpload) {
-                needSourceUpload = true;
-                freeRetry = true;
-                shouldRetry = true;
-              } else {
-                attemptError =
-                    '$errCode: ${startRes['message'] ?? 'Không rõ lỗi'}';
-                needPageReload = true;
-                shouldRetry = true;
-              }
-            } else {
-              needSourceUpload = false;
-              final String prevUrl = (startRes['prevUrl'] ?? '').toString();
+            bool shouldRetry = false;
+            bool freeRetry = false;
+            int customDelaySec = 0;
+            String? attemptError;
 
-              // Đọc & mã hóa sẵn ảnh kế tiếp trong lúc chờ AI xử lý ảnh hiện tại
-              if (pos + 1 < indicesToRun.length) {
-                final int nextIdx = indicesToRun[pos + 1];
-                if (prefetchedIdx != nextIdx) {
-                  prefetchedIdx = nextIdx;
-                  prefetchedNext = prepareTarget(_targets[nextIdx].file);
-                }
-              }
-
-              setState(() => _statusLog =
-                  'AI đang xử lý ảnh ${i + 1}/${_targets.length}...');
-
-              String? resultImgUrl;
-              String? pollError;
-              bool sawTransition = prevUrl.isEmpty;
-
-              for (int sec = 0; sec < 90; sec++) {
-                await Future.delayed(const Duration(seconds: 1));
-                if (!mounted || !_isRunning) {
-                  wasCancelledByUser = true;
+            try {
+              if (workerNeedReload) {
+                updateActiveStatus(
+                    'Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${_targets.length}...');
+                await reloadWorkerPage();
+                if (!mounted || !_isRunning || hitLimitOrAuth) {
+                  if (!hitLimitOrAuth) wasCancelledByUser = true;
                   break;
                 }
+                workerNeedReload = false;
+                workerNeedSource = true;
+              }
 
-                final Map<String, dynamic> poll = await _pollSwapStatus(
-                  prevUrl,
-                  autoConfirmCredits: _autoUseCredits,
-                );
-                final String status = (poll['status'] ?? 'RUNNING').toString();
+              final _PreparedTarget prepared =
+                  await prepareTarget(_targets[i].file);
+              if (!mounted || !_isRunning || hitLimitOrAuth) {
+                if (!hitLimitOrAuth) wasCancelledByUser = true;
+                break;
+              }
 
-                if (status == 'NEED_LOGIN' || status == 'OUT_OF_CREDITS') {
-                  final bool switched = await _tryAutoSwitchAccountForBatch(
-                    exhaustedAccountKeys,
-                    checkedAllOnce: checkedAllAccountsOnce,
-                    markCheckedAll: () => checkedAllAccountsOnce = true,
+              updateActiveStatus(
+                  'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
+
+              final int tsNow = DateTime.now().millisecondsSinceEpoch;
+              final Map<String, dynamic>? startRes =
+                  await runInSubmitSlot<Map<String, dynamic>>(
+                () => _injectAndStartSwap(
+                  targetB64: prepared.base64,
+                  targetName: 'target_${i}_$tsNow.${prepared.fmt.ext}',
+                  targetMime: prepared.fmt.mime,
+                  sourceB64: workerNeedSource ? sourceBase64 : '',
+                  sourceName: 'source_$tsNow.${sourceFmt.ext}',
+                  sourceMime: sourceFmt.mime,
+                  forceUploadSource: workerNeedSource,
+                  controller: ctrl,
+                ),
+              );
+
+              if (startRes == null || !mounted || !_isRunning || hitLimitOrAuth) {
+                if (!hitLimitOrAuth) wasCancelledByUser = true;
+                break;
+              }
+
+              if (startRes['ok'] != true) {
+                final String errCode = (startRes['code'] ?? 'ERR').toString();
+                if (errCode == 'NEED_SOURCE_REUPLOAD' && !workerNeedSource) {
+                  workerNeedSource = true;
+                  freeRetry = true;
+                  shouldRetry = true;
+                } else {
+                  attemptError =
+                      '$errCode: ${startRes['message'] ?? 'Không rõ lỗi'}';
+                  workerNeedReload = true;
+                  shouldRetry = true;
+                }
+              } else {
+                workerNeedSource = false;
+                final String prevUrl = (startRes['prevUrl'] ?? '').toString();
+                updateActiveStatus(
+                    'AI đang xử lý ảnh ${i + 1}/${_targets.length}...');
+
+                String? resultImgUrl;
+                String? pollError;
+                bool sawTransition = prevUrl.isEmpty;
+
+                for (int sec = 0; sec < 120; sec++) {
+                  await Future.delayed(const Duration(seconds: 1));
+                  if (!mounted || !_isRunning || hitLimitOrAuth) {
+                    if (!hitLimitOrAuth) wasCancelledByUser = true;
+                    break;
+                  }
+
+                  final Map<String, dynamic> poll = await _pollSwapStatus(
+                    prevUrl,
+                    autoConfirmCredits: _autoUseCredits,
+                    controller: ctrl,
                   );
-                  if (!mounted || !_isRunning) {
-                    wasCancelledByUser = true;
-                    break;
-                  }
-                  if (switched) {
-                    needPageReload = true;
-                    needSourceUpload = true;
-                    freeRetry = true;
-                    shouldRetry = true;
-                    break;
-                  }
+                  final String status = (poll['status'] ?? 'RUNNING').toString();
 
-                  if (status == 'NEED_LOGIN') {
+                  if (status == 'NEED_LOGIN' || status == 'OUT_OF_CREDITS') {
+                    final bool switched = await trySharedAccountSwitch();
+                    if (!mounted || !_isRunning) {
+                      wasCancelledByUser = true;
+                      break;
+                    }
+                    if (switched) {
+                      workerNeedReload = true;
+                      workerNeedSource = true;
+                      freeRetry = true;
+                      shouldRetry = true;
+                      break;
+                    }
+
+                    if (status == 'NEED_LOGIN') {
+                      pollError =
+                          'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
+                      if (mounted) {
+                        setState(() => _hitNeedLogin = true);
+                      }
+                    } else {
+                      pollError = _autoSwitchAccount && _savedAccounts.length > 1
+                          ? 'Tất cả tài khoản đã lưu đều hết credits.'
+                          : 'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
+                      if (mounted) {
+                        setState(() => _hitNeedLogin = false);
+                      }
+                      unawaited(_refreshAccountState(verifyWithServer: true));
+                    }
+                    hitLimitOrAuth = true;
+                    limitMessage = pollError;
+                    break;
+                  } else if (status == 'CREDIT_CONFIRM') {
                     pollError =
-                        'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
-                    if (mounted) {
-                      setState(() => _hitNeedLogin = true);
+                        'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản để chạy tiếp bằng điểm của bạn.';
+                    hitLimitOrAuth = true;
+                    limitMessage = pollError;
+                    break;
+                  } else if (status == 'PAGE_EXPIRED') {
+                    pollError =
+                        'Phiên trang đã hết hạn (page has expired) — đang tải lại trang...';
+                    workerNeedReload = true;
+                    workerNeedSource = true;
+                    shouldRetry = true;
+                    customDelaySec = 2;
+                    if (expiredRetries < 2) {
+                      expiredRetries++;
+                      freeRetry = true;
+                    }
+                    break;
+                  } else if (status == 'REQUEST_REPEATED' ||
+                      status == 'OVERLOADED') {
+                    pollError =
+                        'Web tạm bận (${poll['message'] ?? 'request repeated'}) — đang chờ và thử lại...';
+                    workerNeedReload = true;
+                    workerNeedSource = true;
+                    shouldRetry = true;
+                    customDelaySec = attempt == 0 ? 6 : 10;
+                    break;
+                  } else if (status == 'SWAL' || status == 'ERROR') {
+                    pollError =
+                        (poll['message'] ?? 'Lỗi từ trang web').toString();
+                    workerNeedReload = true;
+                    if (!isPermanentImageError(pollError)) {
+                      shouldRetry = true;
+                      customDelaySec = 4;
+                    }
+                    break;
+                  } else if (status == 'RESULT_VISIBLE') {
+                    final String foundUrl = (poll['url'] ?? '').toString();
+                    final bool isNew = poll['isNew'] == true;
+                    if (foundUrl.isNotEmpty && (isNew || sawTransition)) {
+                      resultImgUrl = foundUrl;
+                      break;
                     }
                   } else {
-                    pollError = _autoSwitchAccount && _savedAccounts.length > 1
-                        ? 'Tất cả tài khoản đã lưu đều hết credits.'
-                        : 'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
-                    if (mounted) {
-                      setState(() => _hitNeedLogin = false);
+                    if (poll['wrapperVisible'] == false) {
+                      sawTransition = true;
                     }
-                    unawaited(_refreshAccountState(verifyWithServer: true));
-                  }
-                  hitLimitOrAuth = true;
-                  break;
-                } else if (status == 'CREDIT_CONFIRM') {
-                  pollError =
-                      'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản để chạy tiếp bằng điểm của bạn.';
-                  hitLimitOrAuth = true;
-                  break;
-                } else if (status == 'PAGE_EXPIRED') {
-                  pollError =
-                      'Phiên trang đã hết hạn (page has expired) — đang tải lại trang...';
-                  needPageReload = true;
-                  needSourceUpload = true;
-                  shouldRetry = true;
-                  customDelaySec = 2;
-                  if (expiredRetries < 2) {
-                    expiredRetries++;
-                    freeRetry = true;
-                  }
-                  break;
-                } else if (status == 'REQUEST_REPEATED' ||
-                    status == 'OVERLOADED') {
-                  pollError =
-                      'Web tạm chặn lặp yêu cầu (${poll['message'] ?? 'request repeated'}) — đang chờ và thử lại...';
-                  needPageReload = true;
-                  needSourceUpload = true;
-                  shouldRetry = true;
-                  customDelaySec = attempt == 0 ? 6 : 10;
-                  break;
-                } else if (status == 'SWAL' || status == 'ERROR') {
-                  pollError =
-                      (poll['message'] ?? 'Lỗi từ trang web').toString();
-                  needPageReload = true;
-                  shouldRetry = true;
-                  customDelaySec = 4;
-                  break;
-                } else if (status == 'RESULT_VISIBLE') {
-                  final String foundUrl = (poll['url'] ?? '').toString();
-                  final bool isNew = poll['isNew'] == true;
-                  if (foundUrl.isNotEmpty && (isNew || sawTransition)) {
-                    resultImgUrl = foundUrl;
-                    break;
-                  }
-                } else {
-                  if (poll['wrapperVisible'] == false) {
-                    sawTransition = true;
-                  }
-                  final String progress = (poll['progress'] ?? '').toString();
-                  if (progress.isNotEmpty && mounted) {
-                    setState(() => _statusLog =
-                        'Ảnh ${i + 1}/${_targets.length}: $progress');
+                    final String progress = (poll['progress'] ?? '').toString();
+                    if (progress.isNotEmpty &&
+                        activeItems.length <= 1 &&
+                        mounted) {
+                      setState(() => _statusLog =
+                          'Ảnh ${i + 1}/${_targets.length}: $progress');
+                    }
                   }
                 }
-              }
 
-              if (wasCancelledByUser || !mounted || !_isRunning) {
-                wasCancelledByUser = true;
-                break;
-              }
-
-              if (hitLimitOrAuth) {
-                finalError = pollError;
-                break;
-              }
-
-              if (resultImgUrl != null) {
-                swapsSinceReload++;
-                lastSwapDoneAt = DateTime.now();
-                // aifaceswap.io dùng token/Turnstile 1 lần — luôn tải lại trang cho ảnh kế tiếp để tránh "The page has expired"
-                needPageReload = true;
-                needSourceUpload = true;
-                // Giới hạn tối đa 3 tác vụ tải/lưu chạy nền song song để tiết kiệm RAM
-                if (pendingSaves.length >= 3) {
-                  await pendingSaves.removeAt(0);
-                }
-                final Future<void> saveTask = downloadAndSaveResult(
-                  itemIdx: i,
-                  resultImgUrl: resultImgUrl,
-                  itemStart: itemStart,
-                );
-                pendingSaves.add(saveTask);
-                itemDispatched = true;
-                break;
-              } else if (pollError != null) {
-                attemptError = pollError;
-              } else if (!freeRetry) {
-                attemptError = 'Quá thời gian chờ (90s) ở ảnh ${i + 1}';
-                needPageReload = true;
-                shouldRetry = true;
-              }
-            }
-          } catch (e) {
-            if (!mounted || !_isRunning) {
-              wasCancelledByUser = true;
-              break;
-            }
-            attemptError = 'Lỗi ngoại lệ: $e';
-            needPageReload = true;
-            shouldRetry = true;
-          }
-
-          if (wasCancelledByUser || !mounted || !_isRunning) {
-            wasCancelledByUser = true;
-            break;
-          }
-
-          if (freeRetry && shouldRetry) {
-            if (customDelaySec > 0) {
-              setState(() {
-                _statusLog =
-                    attemptError ?? 'Đang làm mới trang cho ảnh ${i + 1}...';
-              });
-              for (int w = 0; w < customDelaySec; w++) {
-                await Future.delayed(const Duration(seconds: 1));
-                if (!mounted || !_isRunning) {
+                if (wasCancelledByUser || !mounted || !_isRunning) {
                   wasCancelledByUser = true;
                   break;
                 }
-              }
-              if (wasCancelledByUser) break;
-            }
-            continue;
-          }
 
-          if (shouldRetry && attempt + 1 < maxAttempts) {
-            final int delaySec =
-                customDelaySec > 0 ? customDelaySec : (attempt == 0 ? 4 : 7);
-            setState(() {
-              _statusLog =
-                  '${attemptError ?? 'Ảnh ${i + 1} gặp lỗi tạm thời'} (thử lại ${attempt + 1}/${maxAttempts - 1} sau ${delaySec}s)...';
-            });
-            for (int w = 0; w < delaySec; w++) {
-              await Future.delayed(const Duration(seconds: 1));
-              if (!mounted || !_isRunning) {
-                wasCancelledByUser = true;
+                if (hitLimitOrAuth) {
+                  finalError = pollError ?? limitMessage;
+                  break;
+                }
+
+                if (resultImgUrl != null) {
+                  // aifaceswap.io dùng token/Turnstile 1 lần — luôn tải lại trang cho ảnh kế tiếp
+                  workerNeedReload = true;
+                  workerNeedSource = true;
+                  final Future<void> saveTask = downloadAndSaveResult(
+                    itemIdx: i,
+                    resultImgUrl: resultImgUrl,
+                    itemStart: itemStart,
+                  );
+                  pendingSaves.add(saveTask);
+                  itemDispatched = true;
+                  break;
+                } else if (pollError != null) {
+                  attemptError = pollError;
+                } else if (!freeRetry) {
+                  attemptError = 'Quá thời gian chờ (120s) ở ảnh ${i + 1}';
+                  workerNeedReload = true;
+                  shouldRetry = true;
+                }
+              }
+            } catch (e) {
+              if (!mounted || !_isRunning || hitLimitOrAuth) {
+                if (!hitLimitOrAuth) wasCancelledByUser = true;
                 break;
               }
+              attemptError = 'Lỗi ngoại lệ: $e';
+              workerNeedReload = true;
+              shouldRetry = true;
             }
-            if (wasCancelledByUser) break;
-            attempt++;
-          } else {
-            finalError = attemptError;
+
+            if (wasCancelledByUser || !mounted || !_isRunning || hitLimitOrAuth) {
+              break;
+            }
+
+            if (freeRetry && shouldRetry) {
+              if (customDelaySec > 0) {
+                for (int w = 0; w < customDelaySec; w++) {
+                  await Future.delayed(const Duration(seconds: 1));
+                  if (!mounted || !_isRunning || hitLimitOrAuth) break;
+                }
+              }
+              continue;
+            }
+
+            if (shouldRetry && attempt + 1 < maxAttempts) {
+              final int delaySec =
+                  customDelaySec > 0 ? customDelaySec : (attempt == 0 ? 4 : 7);
+              updateActiveStatus(
+                  '${attemptError ?? 'Ảnh ${i + 1} gặp lỗi tạm thời'} (thử lại ${attempt + 1}/${maxAttempts - 1} sau ${delaySec}s)...');
+              for (int w = 0; w < delaySec; w++) {
+                await Future.delayed(const Duration(seconds: 1));
+                if (!mounted || !_isRunning || hitLimitOrAuth) break;
+              }
+              attempt++;
+            } else {
+              finalError = attemptError;
+              break;
+            }
+          }
+
+          activeItems.remove(i);
+
+          if (wasCancelledByUser || !mounted || !_isRunning) {
+            if (mounted &&
+                !itemDispatched &&
+                _targets[i].status == ItemStatus.processing) {
+              setState(() {
+                _targets[i].status = ItemStatus.waiting;
+              });
+            }
             break;
           }
-        }
 
-        if (wasCancelledByUser || !mounted || !_isRunning) {
-          if (mounted &&
-              !itemDispatched &&
-              _targets[i].status == ItemStatus.processing) {
-            setState(() {
-              _targets[i].status = ItemStatus.waiting;
-            });
-          }
-          wasCancelledByUser = true;
-          break;
-        }
-
-        if (!itemDispatched) {
-          runFailed++;
-          setState(() {
-            _targets[i].status = ItemStatus.error;
-            _targets[i].errorMessage = finalError ?? 'Lỗi không rõ nguyên nhân';
-            _statusLog = _targets[i].errorMessage!;
-            if (!hitLimitOrAuth) {
-              _runProcessedCount++;
+          if (!itemDispatched) {
+            if (hitLimitOrAuth && finalError == null) {
+              if (mounted) {
+                setState(() => _targets[i].status = ItemStatus.waiting);
+              }
+            } else {
+              runFailed++;
+              if (mounted) {
+                setState(() {
+                  _targets[i].status = ItemStatus.error;
+                  _targets[i].errorMessage =
+                      finalError ?? 'Lỗi không rõ nguyên nhân';
+                  if (!hitLimitOrAuth) {
+                    _runProcessedCount++;
+                  }
+                });
+              }
             }
-          });
-          if (hitLimitOrAuth) {
-            break;
+            if (hitLimitOrAuth) break;
           }
         }
       }
 
+      if (mounted) {
+        setState(() {
+          _statusLog = workerControllers.length > 1
+              ? 'Khởi chạy ${workerControllers.length} luồng xử lý song song cho ${indicesToRun.length} ảnh...'
+              : 'Bắt đầu xử lý ${indicesToRun.length} ảnh...';
+        });
+      }
+
+      await Future.wait([
+        for (int w = 0; w < workerControllers.length; w++) runWorker(w),
+      ]);
+
       if (pendingSaves.isNotEmpty) {
         if (mounted) {
           setState(() {
-            _statusLog =
-                'Đang hoàn tất tải & lưu ${pendingSaves.length} ảnh cuối...';
+            _statusLog = 'Đang hoàn tất tải & lưu ảnh cuối...';
           });
         }
         await Future.wait(pendingSaves);
@@ -3082,13 +3218,20 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         await _loadAppGallery();
       }
     } finally {
+      for (final h in extraHeadless) {
+        try {
+          await h.dispose();
+        } catch (_) {}
+      }
       unawaited(_setKeepScreenOn(false));
     }
 
     if (mounted) {
       setState(() {
         _isRunning = false;
-        if (!hitLimitOrAuth) {
+        if (hitLimitOrAuth && limitMessage != null) {
+          _statusLog = limitMessage!;
+        } else if (!hitLimitOrAuth) {
           _statusLog = wasCancelledByUser
               ? 'Đã dừng ($_completedCount/${_targets.length} ảnh)'
               : 'Hoàn tất $_completedCount/${_targets.length} ảnh';
@@ -6488,6 +6631,7 @@ class _PresetNameDialogState extends State<_PresetNameDialog> {
 class _BatchSettingsBottomSheet extends StatefulWidget {
   final String albumName;
   final int maxBatchLimit;
+  final int concurrency;
   final bool autoRetry;
   final bool keepScreenOn;
   final bool notifyOnDone;
@@ -6496,6 +6640,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final String Function(String raw) sanitizeFolder;
   final void Function({
     required int maxBatchLimit,
+    required int concurrency,
     required bool autoRetry,
     required bool keepScreenOn,
     required bool notifyOnDone,
@@ -6506,6 +6651,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   const _BatchSettingsBottomSheet({
     required this.albumName,
     required this.maxBatchLimit,
+    required this.concurrency,
     required this.autoRetry,
     required this.keepScreenOn,
     required this.notifyOnDone,
@@ -6522,8 +6668,10 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
 
 class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   static const List<int> _limitOptions = [20, 50, 100, 200, 0];
+  static const List<int> _concurrencyOptions = [1, 2, 3];
 
   late int _maxBatchLimit;
+  late int _concurrency;
   late bool _autoRetry;
   late bool _keepScreenOn;
   late bool _notifyOnDone;
@@ -6534,6 +6682,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   void initState() {
     super.initState();
     _maxBatchLimit = widget.maxBatchLimit;
+    _concurrency = widget.concurrency;
     _autoRetry = widget.autoRetry;
     _keepScreenOn = widget.keepScreenOn;
     _notifyOnDone = widget.notifyOnDone;
@@ -6550,6 +6699,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   void _emit() {
     widget.onChanged(
       maxBatchLimit: _maxBatchLimit,
+      concurrency: _concurrency,
       autoRetry: _autoRetry,
       keepScreenOn: _keepScreenOn,
       notifyOnDone: _notifyOnDone,
@@ -6623,6 +6773,29 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                   );
                 }).toList(),
               ),
+              const SizedBox(height: 12),
+              const Text(
+                'Số ảnh xử lý cùng lúc (song song)',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: _concurrencyOptions.map((opt) {
+                  final label = opt == 1
+                      ? '1 ảnh (ổn định)'
+                      : '$opt ảnh cùng lúc';
+                  return ChoiceChip(
+                    label: Text(label),
+                    selected: _concurrency == opt,
+                    onSelected: (_) {
+                      setState(() => _concurrency = opt);
+                      _emit();
+                    },
+                  );
+                }).toList(),
+              ),
               const SizedBox(height: 8),
               const Divider(color: Colors.white12),
               SwitchListTile(
@@ -6632,7 +6805,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                   style: TextStyle(fontSize: 14),
                 ),
                 subtitle: const Text(
-                  'Thử lại tối đa 2 lần trước khi báo lỗi',
+                  'Thử lại tối đa 3 lần trước khi báo lỗi',
                   style: TextStyle(color: Colors.white54, fontSize: 12),
                 ),
                 activeColor: const Color(0xFF6C5CE7),
