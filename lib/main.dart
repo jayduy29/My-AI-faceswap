@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -277,6 +278,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   bool _gallerySelectionMode = false;
   final Set<String> _selectedGalleryUris = {};
   String? _selectedFolderFilter;
+  int _saveFileSeq = 0;
+  final Random _rng = Random();
+  bool _isDownloadingAll = false;
 
   @override
   void initState() {
@@ -817,14 +821,41 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     return null;
   }
 
+  String _buildUniqueFilename(int index, String ext) {
+    _saveFileSeq++;
+    final now = DateTime.now();
+    final y = now.year.toString();
+    final mo = now.month.toString().padLeft(2, '0');
+    final d = now.day.toString().padLeft(2, '0');
+    final h = now.hour.toString().padLeft(2, '0');
+    final mi = now.minute.toString().padLeft(2, '0');
+    final s = now.second.toString().padLeft(2, '0');
+    final ms = now.millisecond.toString().padLeft(3, '0');
+    final seq = _saveFileSeq.toString().padLeft(3, '0');
+    final rand =
+        _rng.nextInt(0x10000).toRadixString(16).padLeft(4, '0');
+    return 'faceswap_$y$mo${d}_$h$mi${s}_${ms}_${seq}_${rand}_$index.$ext';
+  }
+
+  Future<File> _resolveUniqueFile(Directory dir, int index, String ext) async {
+    for (int tries = 0; tries < 20; tries++) {
+      final candidate = File('${dir.path}/${_buildUniqueFilename(index, ext)}');
+      if (!await candidate.exists()) {
+        return candidate;
+      }
+    }
+    return File(
+      '${dir.path}/faceswap_${DateTime.now().microsecondsSinceEpoch}_${_rng.nextInt(999999)}_$index.$ext',
+    );
+  }
+
   Future<String?> _saveImageToGallery(
     Uint8List bytes,
     int index, {
     String? albumOverride,
   }) async {
     final format = _detectImageFormat(bytes);
-    final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final filename = 'faceswap_${timestamp}_$index.${format.ext}';
+    final filename = _buildUniqueFilename(index, format.ext);
     final album = albumOverride ?? _effectiveSaveAlbum();
 
     try {
@@ -847,16 +878,17 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       if (!await dir.exists()) {
         await dir.create(recursive: true);
       }
-      final file = File('${dir.path}/$filename');
+      final file = await _resolveUniqueFile(dir, index, format.ext);
       await file.writeAsBytes(bytes);
-      _prependGalleryEntry(file.path, filename, album);
+      final actualName = file.path.split(Platform.pathSeparator).last;
+      _prependGalleryEntry(file.path, actualName, album);
       return file.path;
     } catch (_) {
       final fallbackDir = Directory('/storage/emulated/0/Download');
       if (!await fallbackDir.exists()) {
         await fallbackDir.create(recursive: true);
       }
-      final file = File('${fallbackDir.path}/$filename');
+      final file = await _resolveUniqueFile(fallbackDir, index, format.ext);
       await file.writeAsBytes(bytes);
       return file.path;
     }
@@ -3116,6 +3148,102 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     }
   }
 
+  Future<void> _downloadAllBatchResults() async {
+    if (_isDownloadingAll) return;
+    final List<int> doneIndices = [
+      for (int idx = 0; idx < _targets.length; idx++)
+        if (_targets[idx].status == ItemStatus.done && _targets[idx].hasResult)
+          idx,
+    ];
+    if (doneIndices.isEmpty) return;
+
+    setState(() {
+      _isDownloadingAll = true;
+      _statusLog = 'Đang tải ${doneIndices.length} ảnh kết quả...';
+    });
+
+    int savedCount = 0;
+    int failCount = 0;
+    try {
+      for (int k = 0; k < doneIndices.length; k++) {
+        final idx = doneIndices[k];
+        if (mounted) {
+          setState(() {
+            _statusLog =
+                'Đang lưu ảnh kết quả ${k + 1}/${doneIndices.length}...';
+          });
+        }
+        final bytes = await _resolveBatchItemBytes(_targets[idx]);
+        if (bytes == null || bytes.isEmpty) {
+          failCount++;
+          continue;
+        }
+        try {
+          await _saveImageToGallery(bytes, idx + 1);
+          savedCount++;
+        } catch (_) {
+          failCount++;
+        }
+      }
+      await _loadAppGallery();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isDownloadingAll = false;
+          _statusLog =
+              'Đã tải $savedCount/${doneIndices.length} ảnh (tên file riêng biệt) vào Pictures/${_effectiveSaveAlbum()}';
+        });
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                'Đã tải $savedCount ảnh${failCount > 0 ? ' ($failCount lỗi)' : ''} vào Pictures/${_effectiveSaveAlbum()}',
+              ),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+      }
+    }
+  }
+
+  Future<void> _downloadGalleryEntries(List<GalleryEntry> entries) async {
+    if (_isDownloadingAll || entries.isEmpty) return;
+    setState(() => _isDownloadingAll = true);
+    int savedCount = 0;
+    int failCount = 0;
+    try {
+      for (int i = 0; i < entries.length; i++) {
+        final bytes = await _readGalleryImageBytes(entries[i].uri);
+        if (bytes == null || bytes.isEmpty) {
+          failCount++;
+          continue;
+        }
+        try {
+          await _saveImageToGallery(bytes, i + 1);
+          savedCount++;
+        } catch (_) {
+          failCount++;
+        }
+      }
+      await _loadAppGallery();
+    } finally {
+      if (mounted) {
+        setState(() => _isDownloadingAll = false);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                'Đã tải $savedCount ảnh${failCount > 0 ? ' ($failCount lỗi)' : ''} (không trùng tên) vào Pictures/${_effectiveSaveAlbum()}',
+              ),
+              duration: const Duration(seconds: 3),
+            ),
+          );
+      }
+    }
+  }
+
   Future<void> _shareBatchItem(BatchItem item, int index) async {
     try {
       if (item.savedUri == null || item.savedUri!.isEmpty) {
@@ -3334,6 +3462,22 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 ),
                 Row(
                   children: [
+                    if (visibleEntries.isNotEmpty)
+                      IconButton(
+                        onPressed: _isDownloadingAll
+                            ? null
+                            : () => _downloadGalleryEntries(visibleEntries),
+                        tooltip: 'Tải tất cả ảnh (tên không trùng)',
+                        icon: _isDownloadingAll
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white70),
+                              )
+                            : const Icon(Icons.download_for_offline_outlined,
+                                color: Color(0xFFA29BFE)),
+                      ),
                     if (_galleryEntries.isNotEmpty)
                       IconButton(
                         onPressed: () =>
@@ -3550,12 +3694,20 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   child: SizedBox(
                     height: 46,
                     child: ElevatedButton.icon(
-                      onPressed: _selectedGalleryUris.isEmpty
+                      onPressed: _selectedGalleryUris.isEmpty || _isDownloadingAll
                           ? null
-                          : () => _shareUris(_selectedGalleryUris.toList()),
-                      icon: const Icon(Icons.share, color: Colors.white),
+                          : () {
+                              final selectedEntries = visibleEntries
+                                  .where((e) =>
+                                      _selectedGalleryUris.contains(e.uri))
+                                  .toList();
+                              _downloadGalleryEntries(selectedEntries);
+                            },
+                      icon: const Icon(Icons.download,
+                          color: Colors.white, size: 18),
                       label: Text(
-                        'Chia sẻ (${_selectedGalleryUris.length})',
+                        'Tải (${_selectedGalleryUris.length})',
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                             color: Colors.white, fontWeight: FontWeight.w600),
                       ),
@@ -3568,7 +3720,28 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     ),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SizedBox(
+                    height: 46,
+                    child: OutlinedButton.icon(
+                      onPressed: _selectedGalleryUris.isEmpty
+                          ? null
+                          : () => _shareUris(_selectedGalleryUris.toList()),
+                      icon: const Icon(Icons.share, size: 18),
+                      label: const Text('Chia sẻ',
+                          overflow: TextOverflow.ellipsis),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white24),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Expanded(
                   child: SizedBox(
                     height: 46,
@@ -3576,8 +3749,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       onPressed: _selectedGalleryUris.isEmpty
                           ? null
                           : _deleteSelectedGalleryImages,
-                      icon: const Icon(Icons.delete_outline),
-                      label: Text('Xóa (${_selectedGalleryUris.length})'),
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      label: const Text('Xóa', overflow: TextOverflow.ellipsis),
                       style: OutlinedButton.styleFrom(
                         foregroundColor: Colors.redAccent,
                         side: const BorderSide(color: Colors.redAccent),
@@ -4268,6 +4441,43 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         ),
                         style: OutlinedButton.styleFrom(
                           side: const BorderSide(color: Colors.orangeAccent),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (!_isRunning && _completedCount > 0) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 44,
+                      child: OutlinedButton.icon(
+                        onPressed: _isDownloadingAll
+                            ? null
+                            : _downloadAllBatchResults,
+                        icon: _isDownloadingAll
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Color(0xFFA29BFE),
+                                ),
+                              )
+                            : const Icon(Icons.download,
+                                color: Color(0xFFA29BFE)),
+                        label: Text(
+                          _isDownloadingAll
+                              ? 'Đang tải tất cả ảnh kết quả...'
+                              : 'Tải tất cả kết quả ($_completedCount ảnh)',
+                          style: const TextStyle(
+                            color: Color(0xFFA29BFE),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Color(0xFF6C5CE7)),
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),

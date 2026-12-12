@@ -12,7 +12,7 @@
       <div class="brand-badge">FS</div>
       <div>
         <h1>FaceSwap Auto</h1>
-        <p class="subtitle">Phiên bản Web v2.2 • đồng bộ với App</p>
+        <p class="subtitle">Phiên bản Web v2.3 • đồng bộ với App</p>
       </div>
     </div>
 
@@ -76,6 +76,7 @@
           <div class="action-row">
             <button id="btn-start" class="btn-primary" disabled>Bắt đầu ghép ảnh</button>
             <button id="btn-retry-errors" class="btn-secondary hidden">Thử lại ảnh lỗi</button>
+            <button id="btn-download-batch" class="btn-secondary hidden">⬇ Tải tất cả (<span id="batch-done-count">0</span>)</button>
             <button id="btn-stop" class="btn-danger hidden">Dừng</button>
           </div>
         </div>
@@ -117,13 +118,19 @@
     <section id="tab-gallery" class="tab-panel">
       <div class="panel">
         <div class="panel-header">
-          <div class="row-gap">
+          <div class="row-gap wrap">
             <h2>Thư viện ảnh đã ghép</h2>
             <select id="gallery-folder-filter" class="select-dark">
               <option value="">Tất cả thư mục</option>
             </select>
           </div>
-          <div class="row-gap">
+          <div class="row-gap wrap">
+            <button id="btn-gallery-download-selected" class="btn-secondary hidden">
+              ⬇ Tải đã chọn (<span id="selected-download-count">0</span>)
+            </button>
+            <button id="btn-gallery-download-all" class="btn-primary hidden" style="flex:0 0 auto">
+              ⬇ Tải tất cả (<span id="gallery-visible-count">0</span>)
+            </button>
             <button id="btn-gallery-delete-selected" class="btn-text danger hidden">
               Xóa đã chọn (<span id="selected-count">0</span>)
             </button>

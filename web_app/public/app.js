@@ -968,6 +968,8 @@ function renderState(st) {
   $('btn-start').classList.toggle('hidden', st.isRunning);
   $('btn-stop').classList.toggle('hidden', !st.isRunning);
   $('btn-retry-errors').classList.toggle('hidden', st.isRunning || st.errorCount === 0);
+  $('batch-done-count').textContent = st.completedCount || 0;
+  $('btn-download-batch').classList.toggle('hidden', st.isRunning || !st.completedCount);
 
   const limitLabel = hasLimit ? `${st.targets.length}/${prefs.maxBatchLimit}` : `${st.targets.length}`;
   $('target-count-label').textContent = limitLabel;
@@ -997,7 +999,26 @@ function renderState(st) {
         badge.className = 'badge-done';
         badge.textContent = '✓';
         card.appendChild(badge);
-        card.onclick = () => openPreview(t.savedUrl, t.originalUrl, `Ảnh kết quả #${idx + 1}`);
+
+        const dl = document.createElement('button');
+        dl.className = 'badge-download';
+        dl.textContent = '⬇';
+        dl.title = `Tải ảnh #${idx + 1} (tên file không trùng)`;
+        dl.onclick = (e) => {
+          e.stopPropagation();
+          downloadSingleResult({
+            url: t.savedUrl,
+            relPath: t.savedRelPath,
+            idx: idx + 1,
+          });
+        };
+        card.appendChild(dl);
+
+        card.onclick = () =>
+          openPreview(t.savedUrl, t.originalUrl, `Ảnh kết quả #${idx + 1}`, {
+            relPath: t.savedRelPath,
+            idx: idx + 1,
+          });
       } else {
         const ov = document.createElement('div');
         ov.className = `thumb-overlay ${t.status === 'error' ? 'badge-error' : ''}`;
@@ -1337,6 +1358,228 @@ async function savePrefsPatch(patch) {
 }
 
 // ===========================================================================
+// COLLISION-FREE DOWNLOADS (SINGLE + ZIP ALL — SERVER & STANDALONE)
+// ===========================================================================
+let clientDownloadSeq = 0;
+function makeUniqueDownloadName(index = 1, ext = 'jpg', prefix = 'faceswap') {
+  clientDownloadSeq++;
+  const now = new Date();
+  const y = now.getFullYear();
+  const mo = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const h = String(now.getHours()).padStart(2, '0');
+  const mi = String(now.getMinutes()).padStart(2, '0');
+  const s = String(now.getSeconds()).padStart(2, '0');
+  const ms = String(now.getMilliseconds()).padStart(3, '0');
+  const seq = String(clientDownloadSeq).padStart(3, '0');
+  const rand = Math.floor(Math.random() * 0x10000)
+    .toString(16)
+    .padStart(4, '0');
+  const cleanExt = String(ext || 'jpg').replace(/^\./, '').toLowerCase();
+  return `${prefix}_${y}${mo}${d}_${h}${mi}${s}_${ms}_${seq}_${rand}_${index}.${cleanExt}`;
+}
+
+function guessExtFromName(name) {
+  const m = String(name || '').match(/\.([a-zA-Z0-9]{2,5})$/);
+  return m ? m[1].toLowerCase() : 'jpg';
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+const CLIENT_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function clientCrc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CLIENT_CRC32_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildClientZipBlob(entries) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
+
+  for (const item of entries) {
+    const nameBytes = enc.encode(item.name);
+    const dataBytes = item.bytes;
+    const crc = clientCrc32(dataBytes);
+    const size = dataBytes.length;
+
+    const lh = new ArrayBuffer(30);
+    const lv = new DataView(lh);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true);
+    lv.setUint16(8, 0, true);
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localParts.push(new Uint8Array(lh), nameBytes, dataBytes);
+
+    const ch = new ArrayBuffer(46);
+    const cv = new DataView(ch);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint32(42, offset, true);
+    centralParts.push(new Uint8Array(ch), nameBytes);
+
+    offset += 30 + nameBytes.length + size;
+  }
+
+  let centralSize = 0;
+  for (const p of centralParts) centralSize += p.length;
+  const eocd = new ArrayBuffer(22);
+  const ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+
+  return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], {
+    type: 'application/zip',
+  });
+}
+
+async function downloadSingleResult({ url, relPath, idx = 1 }) {
+  if (!isStandaloneMode && relPath) {
+    const a = document.createElement('a');
+    a.href = `/api/download?relPath=${encodeURIComponent(relPath)}&idx=${encodeURIComponent(idx)}&t=${Date.now()}`;
+    a.download = makeUniqueDownloadName(idx, guessExtFromName(relPath));
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+  if (!url) return;
+  try {
+    const resp = await fetch(url);
+    const blob = await resp.blob();
+    const ext = (blob.type || '').includes('png')
+      ? 'png'
+      : (blob.type || '').includes('webp')
+      ? 'webp'
+      : guessExtFromName(relPath || url);
+    triggerBlobDownload(blob, makeUniqueDownloadName(idx, ext));
+  } catch (e) {
+    alert(`Không thể tải ảnh: ${e.message}`);
+  }
+}
+
+async function downloadZipResults({ scope, relPaths = [], folder = '', btn = null }) {
+  const prevText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Đang nén file tải về...';
+  }
+  try {
+    if (isStandaloneMode) {
+      const rows = await idbGetAll('gallery');
+      let list = [];
+      if (relPaths.length > 0) {
+        const wanted = new Set(relPaths);
+        list = rows.filter((r) => wanted.has(r.relPath));
+      } else if (scope === 'batch') {
+        const wanted = new Set(
+          localState.targets
+            .filter((t) => t.status === 'done' && t.savedRelPath)
+            .map((t) => t.savedRelPath)
+        );
+        list = rows.filter((r) => wanted.has(r.relPath));
+      } else {
+        list = rows.filter((r) => !folder || (r.folder || '') === folder);
+      }
+      if (list.length === 0) {
+        alert('Không có ảnh kết quả nào để tải.');
+        return;
+      }
+      const zipEntries = [];
+      for (let i = 0; i < list.length; i++) {
+        const r = list[i];
+        const bytes = new Uint8Array(await r.blob.arrayBuffer());
+        const ext = guessExtFromName(r.name);
+        zipEntries.push({
+          name: makeUniqueDownloadName(i + 1, ext),
+          bytes,
+        });
+      }
+      const zipBlob = buildClientZipBlob(zipEntries);
+      triggerBlobDownload(
+        zipBlob,
+        makeUniqueDownloadName(zipEntries.length, 'zip', 'faceswap_all')
+      );
+      return;
+    }
+
+    const resp = await fetch('/api/download-zip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope, relPaths, folder }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}`);
+    }
+    const blob = await resp.blob();
+    const cd = resp.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/i);
+    const filename =
+      (match && match[1]) ||
+      makeUniqueDownloadName(relPaths.length || 1, 'zip', 'faceswap_all');
+    triggerBlobDownload(blob, filename);
+  } catch (e) {
+    alert(`Lỗi tải tất cả ảnh: ${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+}
+
+// ===========================================================================
 // GALLERY
 // ===========================================================================
 async function loadGallery() {
@@ -1372,12 +1615,20 @@ async function loadGallery() {
   renderGalleryGrid();
 }
 
+function updateGallerySelectionButtons(visibleCount) {
+  $('selected-count').textContent = selectedGallery.size;
+  $('selected-download-count').textContent = selectedGallery.size;
+  $('gallery-visible-count').textContent = visibleCount;
+  $('btn-gallery-delete-selected').classList.toggle('hidden', selectedGallery.size === 0);
+  $('btn-gallery-download-selected').classList.toggle('hidden', selectedGallery.size === 0);
+  $('btn-gallery-download-all').classList.toggle('hidden', visibleCount === 0);
+}
+
 function renderGalleryGrid() {
   const filter = $('gallery-folder-filter').value;
   const visible = filter ? galleryEntries.filter((e) => e.folder === filter) : galleryEntries;
 
-  $('selected-count').textContent = selectedGallery.size;
-  $('btn-gallery-delete-selected').classList.toggle('hidden', selectedGallery.size === 0);
+  updateGallerySelectionButtons(visible.length);
 
   if (visible.length === 0) {
     $('gallery-empty').classList.remove('hidden');
@@ -1389,11 +1640,15 @@ function renderGalleryGrid() {
 
   const grid = $('gallery-grid');
   grid.innerHTML = '';
-  visible.forEach((entry) => {
+  visible.forEach((entry, idx) => {
     const card = document.createElement('div');
     card.className = 'thumb-card';
     card.innerHTML = `<img src="${entry.url}" loading="lazy" alt="${escapeHtml(entry.name)}" />`;
-    card.onclick = () => openPreview(entry.url, null, entry.name);
+    card.onclick = () =>
+      openPreview(entry.url, null, entry.name, {
+        relPath: entry.relPath,
+        idx: idx + 1,
+      });
 
     const chk = document.createElement('input');
     chk.type = 'checkbox';
@@ -1403,10 +1658,24 @@ function renderGalleryGrid() {
       e.stopPropagation();
       if (chk.checked) selectedGallery.add(entry.relPath);
       else selectedGallery.delete(entry.relPath);
-      $('selected-count').textContent = selectedGallery.size;
-      $('btn-gallery-delete-selected').classList.toggle('hidden', selectedGallery.size === 0);
+      updateGallerySelectionButtons(visible.length);
     };
     card.appendChild(chk);
+
+    const dl = document.createElement('button');
+    dl.className = 'badge-download';
+    dl.textContent = '⬇';
+    dl.title = 'Tải ảnh này (tên file không trùng)';
+    dl.onclick = (e) => {
+      e.stopPropagation();
+      downloadSingleResult({
+        url: entry.url,
+        relPath: entry.relPath,
+        idx: idx + 1,
+      });
+    };
+    card.appendChild(dl);
+
     grid.appendChild(card);
   });
 }
@@ -1414,11 +1683,17 @@ function renderGalleryGrid() {
 // ===========================================================================
 // PREVIEW & BEFORE/AFTER MODAL
 // ===========================================================================
-function openPreview(afterUrl, beforeUrl, title) {
+let currentPreviewMeta = null;
+
+function openPreview(afterUrl, beforeUrl, title, meta = null) {
+  currentPreviewMeta = { url: afterUrl, relPath: meta?.relPath || null, idx: meta?.idx || 1 };
   $('preview-title').textContent = title || 'Xem ảnh';
   $('preview-img').src = afterUrl;
-  $('btn-preview-download').href = afterUrl;
-  $('btn-preview-download').download = title || 'faceswap.jpg';
+  $('btn-preview-download').href = '#';
+  $('btn-preview-download').onclick = (e) => {
+    e.preventDefault();
+    if (currentPreviewMeta) downloadSingleResult(currentPreviewMeta);
+  };
 
   const hasCompare = Boolean(beforeUrl);
   $('btn-compare-toggle').classList.toggle('hidden', !hasCompare);
@@ -1658,7 +1933,22 @@ $('form-email-login').onsubmit = async (e) => {
   }
 };
 
-// Gallery actions
+// Gallery & Batch download actions
+$('btn-download-batch').onclick = () =>
+  downloadZipResults({ scope: 'batch', btn: $('btn-download-batch') });
+$('btn-gallery-download-all').onclick = () =>
+  downloadZipResults({
+    scope: 'gallery',
+    folder: $('gallery-folder-filter').value,
+    btn: $('btn-gallery-download-all'),
+  });
+$('btn-gallery-download-selected').onclick = () => {
+  if (selectedGallery.size === 0) return;
+  downloadZipResults({
+    relPaths: [...selectedGallery],
+    btn: $('btn-gallery-download-selected'),
+  });
+};
 $('gallery-folder-filter').onchange = renderGalleryGrid;
 $('btn-gallery-refresh').onclick = loadGallery;
 $('btn-gallery-delete-selected').onclick = async () => {

@@ -1189,13 +1189,127 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
   );
 }
 
+let fileSaveSeq = 0;
+function makeUniqueFilename(index, ext, prefix = 'faceswap') {
+  fileSaveSeq++;
+  const now = new Date();
+  const y = now.getFullYear();
+  const mo = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const h = String(now.getHours()).padStart(2, '0');
+  const mi = String(now.getMinutes()).padStart(2, '0');
+  const s = String(now.getSeconds()).padStart(2, '0');
+  const ms = String(now.getMilliseconds()).padStart(3, '0');
+  const seq = String(fileSaveSeq).padStart(3, '0');
+  const rand = Math.floor(Math.random() * 0x10000)
+    .toString(16)
+    .padStart(4, '0');
+  const cleanExt = String(ext || 'jpg').replace(/^\./, '').toLowerCase();
+  return `${prefix}_${y}${mo}${d}_${h}${mi}${s}_${ms}_${seq}_${rand}_${index}.${cleanExt}`;
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBuffer(entries) {
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime =
+    ((now.getHours() & 0x1f) << 11) |
+    ((now.getMinutes() & 0x3f) << 5) |
+    ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate =
+    (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) |
+    (((now.getMonth() + 1) & 0x0f) << 5) |
+    (now.getDate() & 0x1f);
+
+  for (const item of entries) {
+    const nameBuf = Buffer.from(item.name, 'utf8');
+    const dataBuf = item.data;
+    const crc = crc32(dataBuf);
+    const size = dataBuf.length;
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8
+    local.writeUInt16LE(0, 8); // STORE
+    local.writeUInt16LE(dosTime, 10);
+    local.writeUInt16LE(dosDate, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(size, 18);
+    local.writeUInt32LE(size, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    localChunks.push(local, nameBuf, dataBuf);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(dosTime, 12);
+    central.writeUInt16LE(dosDate, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(size, 20);
+    central.writeUInt32LE(size, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralChunks.push(central, nameBuf);
+
+    offset += 30 + nameBuf.length + size;
+  }
+
+  const centralDir = Buffer.concat(centralChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localChunks, centralDir, eocd]);
+}
+
 async function saveOutputBuffer(buf, index) {
   const fmt = detectImageFormat(buf);
   const sub = effectiveSaveSubfolder();
   const targetDir = sub ? path.join(OUTPUT_DIR, sub) : OUTPUT_DIR;
   await fsp.mkdir(targetDir, { recursive: true });
-  const filename = `faceswap_${Date.now()}_${index}.${fmt.ext}`;
-  const fullPath = path.join(targetDir, filename);
+  let filename = makeUniqueFilename(index, fmt.ext);
+  let fullPath = path.join(targetDir, filename);
+  while (fs.existsSync(fullPath)) {
+    filename = makeUniqueFilename(index, fmt.ext);
+    fullPath = path.join(targetDir, filename);
+  }
   await fsp.writeFile(fullPath, buf);
   const relPath = sub ? `${sub}/${filename}` : filename;
   return {
@@ -1522,10 +1636,14 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
       }
     }
 
+    const savedLimitLog = hitLimitOrAuth ? statusLog : null;
     if (pendingSaves.length > 0) {
       statusLog = `Đang hoàn tất tải & lưu ${pendingSaves.length} ảnh cuối...`;
       broadcastState();
       await Promise.all(pendingSaves);
+    }
+    if (savedLimitLog) {
+      statusLog = savedLimitLog;
     }
   } catch (e) {
     statusLog = `Lỗi: ${e.message}`;
@@ -1871,6 +1989,68 @@ app.post('/api/gallery/delete', async (req, res) => {
     }
   }
   res.json({ ok: true });
+});
+
+app.get('/api/download', async (req, res) => {
+  const rel = String(req.query.relPath || '');
+  const idx = Number(req.query.idx || 1) || 1;
+  const resolved = path.resolve(OUTPUT_DIR, rel);
+  if (!rel || !resolved.startsWith(OUTPUT_DIR) || !fs.existsSync(resolved)) {
+    return res.status(404).json({ error: 'Không tìm thấy ảnh' });
+  }
+  const ext = path.extname(resolved).replace(/^\./, '') || 'jpg';
+  const uniqueName = makeUniqueFilename(idx, ext);
+  res.setHeader('Content-Disposition', `attachment; filename="${uniqueName}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(resolved);
+});
+
+app.post('/api/download-zip', async (req, res) => {
+  try {
+    const scope = String(req.body?.scope || '');
+    let relPaths = Array.isArray(req.body?.relPaths) ? req.body.relPaths : [];
+
+    if (relPaths.length === 0 && scope === 'batch') {
+      relPaths = targets
+        .filter((t) => t.status === 'done' && t.savedRelPath)
+        .map((t) => t.savedRelPath);
+    } else if (relPaths.length === 0 && scope === 'gallery') {
+      const folderFilter = String(req.body?.folder || '');
+      const all = await listGalleryImages();
+      relPaths = all
+        .filter((e) => !folderFilter || e.folder === folderFilter)
+        .map((e) => e.relPath);
+    }
+
+    const zipEntries = [];
+    for (let i = 0; i < relPaths.length; i++) {
+      const rel = String(relPaths[i] || '');
+      const resolved = path.resolve(OUTPUT_DIR, rel);
+      if (!rel || !resolved.startsWith(OUTPUT_DIR) || !fs.existsSync(resolved)) {
+        continue;
+      }
+      const data = await fsp.readFile(resolved);
+      if (data.length === 0) continue;
+      const ext = path.extname(resolved).replace(/^\./, '') || 'jpg';
+      zipEntries.push({
+        name: makeUniqueFilename(i + 1, ext),
+        data,
+      });
+    }
+
+    if (zipEntries.length === 0) {
+      return res.status(404).json({ error: 'Không có ảnh kết quả nào để tải' });
+    }
+
+    const zipBuf = buildZipBuffer(zipEntries);
+    const zipName = makeUniqueFilename(zipEntries.length, 'zip', 'faceswap_all');
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${zipName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(zipBuf);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.listen(PORT, () => {
