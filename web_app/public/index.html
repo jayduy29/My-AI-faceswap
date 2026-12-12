@@ -17,9 +17,9 @@
     </div>
 
     <div class="topbar-actions">
-      <button id="btn-server" class="chip-btn" title="Kết nối máy chủ tự động hóa">
-        <span id="server-dot" class="dot dot-off"></span>
-        <span id="server-label">Máy chủ</span>
+      <button id="btn-bridge" class="chip-btn hidden" title="Kết nối trực tiếp tab aifaceswap.io (không cần máy chủ)">
+        <span id="bridge-dot" class="dot dot-off"></span>
+        <span id="bridge-label">Kết nối aifaceswap.io</span>
       </button>
       <button id="btn-account" class="chip-btn" title="Quản lý tài khoản">
         <span id="account-chip-label">Tài khoản</span>
@@ -27,18 +27,6 @@
       <button id="btn-settings" class="icon-btn" title="Cài đặt batch & thư mục lưu">⚙️</button>
     </div>
   </header>
-
-  <div id="server-banner" class="server-banner hidden">
-    <div class="server-banner-inner">
-      <div class="server-banner-text">
-        <strong>Chưa kết nối máy chủ xử lý cục bộ</strong> — Để chạy ghép ảnh tự động từ trang GitHub Pages này, hãy chạy backend trên máy (<code>cd web_app &amp;&amp; npm install &amp;&amp; npx playwright install chromium &amp;&amp; npm start</code>) rồi kết nối:
-      </div>
-      <div class="server-banner-controls">
-        <input id="input-server-url" type="url" class="input-dark" placeholder="http://localhost:3456" />
-        <button id="btn-server-connect" class="btn-primary" style="flex:0 0 auto">Kết nối</button>
-      </div>
-    </div>
-  </div>
 
   <nav class="tabs">
     <button class="tab active" data-tab="swap">Ghép ảnh hàng loạt</button>
@@ -270,6 +258,33 @@
           </div>
           <input id="compare-slider" type="range" min="0" max="100" value="50" class="compare-slider" />
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ZERO-SERVER BROWSER BRIDGE -->
+  <div id="modal-bridge" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Chạy trực tiếp trên trình duyệt (không cần máy chủ)</h3>
+        <button class="icon-btn modal-close" data-close="modal-bridge">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0;font-size:13px;line-height:1.5;color:#d1d5db">
+          Trang GitHub Pages này chạy <b>100% trên trình duyệt</b> (không cần cài Node.js hay bật máy chủ).
+          Để ghép ảnh tự động trên <code>aifaceswap.io</code>:
+        </p>
+        <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.6;color:#d1d5db">
+          <li>Bấm <b>Mở aifaceswap.io</b> bên dưới (giữ nguyên tab này mở).</li>
+          <li>Cài 1 lần bằng <b>Tampermonkey</b> (bấm <b>Tải Userscript</b>) hoặc bấm <b>Sao chép Bridge Script</b> rồi dán vào Console (F12) ở tab <code>aifaceswap.io</code>.</li>
+          <li>Tab <code>aifaceswap.io</code> sẽ tự kết nối với trang này — từ đó bấm <b>Bắt đầu ghép ảnh</b> là chạy hoàn toàn tự động!</li>
+        </ol>
+        <div class="row-gap wrap">
+          <button id="btn-open-target-tab" class="btn-primary">Mở aifaceswap.io</button>
+          <button id="btn-copy-bridge" class="btn-secondary">Sao chép Bridge Script</button>
+          <button id="btn-download-userscript" class="btn-secondary">Tải Userscript (.user.js)</button>
+        </div>
+        <div id="bridge-modal-msg" class="msg-text hidden"></div>
       </div>
     </div>
   </div>
