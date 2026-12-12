@@ -271,6 +271,8 @@ async function ensureBrowser({ headless = true } = {}) {
   return browserPage;
 }
 
+let lastPageLoadAt = 0;
+
 async function loadFreshPage() {
   const page = await ensureBrowser({ headless: browserHeadless });
   try {
@@ -278,11 +280,13 @@ async function loadFreshPage() {
       Object.keys(localStorage).forEach((k) => {
         if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
       });
+      window.__fsLastCreditConfirmAt = 0;
     });
   } catch (_) {}
 
   await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await page.waitForTimeout(1200);
+  lastPageLoadAt = Date.now();
+  await page.waitForTimeout(1500);
 }
 
 const ACCOUNT_JS_HELPERS = `
@@ -670,59 +674,77 @@ async function claimDailyCredits() {
 }
 
 async function loginWithEmail(email, password) {
-  const page = await ensureOnTargetOrigin();
-  const res = await page.evaluate(
-    new Function(
-      'creds',
-      `return (async () => {
-        const { email, password } = creds;
-        ${ACCOUNT_JS_HELPERS}
-        for (let k = 0; k < 20; k++) {
-          if (window.MYGLOBAL && window.MYGLOBAL.verify_axios) break;
-          await sleep(250);
-        }
-        if (!window.MYGLOBAL || !window.MYGLOBAL.verify_axios) {
-          return { ok: false, message: 'Trang web chưa sẵn sàng, hãy thử lại.' };
-        }
-        try {
-          const r = await window.MYGLOBAL.verify_axios({
-            url: '/api/account/login',
-            method: 'post',
-            data: { email, password }
-          });
-          if (r && r.code == 200 && r.data) {
-            const store = getStore();
-            if (store && typeof store.onSignIn === 'function') {
-              store.onSignIn(r, 'email');
-            } else if (window.CommonHistory && r.data.api_token) {
-              window.CommonHistory.setItem('id_token', r.data.api_token);
-              window.CommonHistory.setItem('user', r.data);
-            }
-            const token = r.data.api_token || (store && store.id_token) || '';
-            const claimList = getClaimList(store);
-            let list = loadSaved();
-            if (token) {
-              list = upsertSaved(list, r.data, token, claimList, false);
-              writeSaved(list);
-            }
-            return {
-              ok: true,
-              message: 'Đăng nhập thành công!',
-              sync: buildSyncResult(getStore(), token, r.data, list, claimList)
-            };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0 || Date.now() - lastPageLoadAt > 5 * 60 * 1000) {
+      await loadFreshPage();
+    }
+    const page = await ensureOnTargetOrigin();
+    const res = await page.evaluate(
+      new Function(
+        'creds',
+        `return (async () => {
+          const { email, password } = creds;
+          ${ACCOUNT_JS_HELPERS}
+          for (let k = 0; k < 20; k++) {
+            if (window.MYGLOBAL && window.MYGLOBAL.verify_axios) break;
+            await sleep(250);
           }
-          return { ok: false, message: (r && r.message) ? String(r.message) : 'Sai email hoặc mật khẩu' };
-        } catch (err) {
-          return { ok: false, message: (err && err.message) ? String(err.message) : 'Lỗi đăng nhập' };
-        }
-      })();`
-    ),
-    { email, password }
-  );
-  if (res && res.ok && res.sync) {
-    applySyncPayload(res.sync);
+          if (!window.MYGLOBAL || !window.MYGLOBAL.verify_axios) {
+            return { ok: false, message: 'Trang web chưa sẵn sàng, hãy thử lại.' };
+          }
+          try {
+            const r = await window.MYGLOBAL.verify_axios({
+              url: '/api/account/login',
+              method: 'post',
+              data: { email, password }
+            });
+            if (r && r.code == 200 && r.data) {
+              const store = getStore();
+              if (store && typeof store.onSignIn === 'function') {
+                store.onSignIn(r, 'email');
+              } else if (window.CommonHistory && r.data.api_token) {
+                window.CommonHistory.setItem('id_token', r.data.api_token);
+                window.CommonHistory.setItem('user', r.data);
+              }
+              const token = r.data.api_token || (store && store.id_token) || '';
+              const claimList = getClaimList(store);
+              let list = loadSaved();
+              if (token) {
+                list = upsertSaved(list, r.data, token, claimList, false);
+                writeSaved(list);
+              }
+              return {
+                ok: true,
+                message: 'Đăng nhập thành công!',
+                sync: buildSyncResult(getStore(), token, r.data, list, claimList)
+              };
+            }
+            return { ok: false, message: (r && r.message) ? String(r.message) : 'Sai email hoặc mật khẩu' };
+          } catch (err) {
+            return { ok: false, message: (err && err.message) ? String(err.message) : 'Lỗi đăng nhập' };
+          }
+        })();`
+      ),
+      { email, password }
+    );
+    if (res && res.ok && res.sync) {
+      applySyncPayload(res.sync);
+      return res;
+    }
+    const msgLower = String((res && res.message) || '').toLowerCase();
+    if (
+      attempt === 0 &&
+      (msgLower.includes('page has expired') ||
+        msgLower.includes('expired') ||
+        msgLower.includes('csrf') ||
+        msgLower.includes('request repeated'))
+    ) {
+      await new Promise((r) => setTimeout(r, 2000));
+      continue;
+    }
+    return res || { ok: false, message: 'Lỗi đăng nhập' };
   }
-  return res || { ok: false, message: 'Lỗi đăng nhập' };
+  return { ok: false, message: 'Lỗi đăng nhập' };
 }
 
 async function logoutAccount() {
@@ -974,6 +996,10 @@ async function injectAndStartSwap(page, { targetPath, sourcePath, forceUploadSou
     if (startBtn.disabled || startBtn.classList.contains('is-disabled')) {
       return { ok: false, code: 'BUTTON_DISABLED', message: 'Nút Start đang bị khóa' };
     }
+    // Xóa các thông báo toast lỗi cũ còn sót trên DOM trước khi bấm Start
+    document.querySelectorAll('.el-message').forEach((m) => m.remove());
+    window.__fsLastCreditConfirmAt = 0;
+
     startBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
     await sleep(150);
     startBtn.click();
@@ -991,6 +1017,31 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
         if (!el) return false;
         const st = window.getComputedStyle(el);
         return st.display !== 'none' && st.visibility !== 'hidden';
+      }
+
+      function classifyTransient(text) {
+        const lower = String(text || '').toLowerCase();
+        if (
+          lower.includes('page has expired') ||
+          lower.includes('token mismatch') ||
+          lower.includes('csrf') ||
+          lower.includes('page expired')
+        ) {
+          return 'PAGE_EXPIRED';
+        }
+        if (
+          lower.includes('request repeated') ||
+          lower.includes('repeated request') ||
+          lower.includes('too many request') ||
+          lower.includes('frequently') ||
+          lower.includes('please wait') ||
+          lower.includes('busy') ||
+          lower.includes('overloaded') ||
+          lower.includes('try again later')
+        ) {
+          return 'REQUEST_REPEATED';
+        }
+        return null;
       }
 
       const priceModal = document.getElementById('price-modal');
@@ -1017,7 +1068,11 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
 
         if (isLoggedIn && (lower.includes('consume your credits') || confirmText.includes('continue use'))) {
           if (autoConfirmCredits && confirmBtn) {
-            confirmBtn.click();
+            const now = Date.now();
+            if (!window.__fsLastCreditConfirmAt || now - window.__fsLastCreditConfirmAt > 4000) {
+              window.__fsLastCreditConfirmAt = now;
+              confirmBtn.click();
+            }
             return { status: 'RUNNING', progress: 'Đang dùng credits tài khoản để tiếp tục...' };
           }
           return { status: 'CREDIT_CONFIRM', message: combined };
@@ -1028,8 +1083,10 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
         if (lower.includes('daily limit') || lower.includes('free quota') || lower.includes('sign in') || lower.includes('login')) {
           return { status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN', message: combined };
         }
-        if (lower.includes('overloaded')) {
-          return { status: 'OVERLOADED', message: combined };
+        const transient = classifyTransient(combined);
+        if (transient) {
+          if (confirmBtn) confirmBtn.click();
+          return { status: transient, message: combined };
         }
         return { status: 'SWAL', message: combined };
       }
@@ -1037,7 +1094,14 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
       const errToast = document.querySelector('.el-message--error .el-message__content');
       if (errToast && isVisible(errToast.closest('.el-message'))) {
         const msg = (errToast.innerText || '').trim();
-        if (msg) return { status: 'ERROR', message: msg };
+        if (msg) {
+          const transient = classifyTransient(msg);
+          if (transient) {
+            errToast.closest('.el-message')?.remove();
+            return { status: transient, message: msg };
+          }
+          return { status: 'ERROR', message: msg };
+        }
       }
 
       const wrapper = document.querySelector('.result-wrapper');
@@ -1186,6 +1250,8 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
 
   try {
     const page = await ensureBrowser({ headless: browserHeadless });
+    let swapsSinceReload = 0;
+    let lastSwapDoneAt = 0;
 
     for (let pos = 0; pos < indicesToRun.length; pos++) {
       const i = indicesToRun[pos];
@@ -1198,12 +1264,28 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
       targets[i].errorMessage = null;
       broadcastState();
 
+      // Chủ động tải lại trang định kỳ (sau mỗi 8 ảnh hoặc quá 5 phút) để làm mới CSRF token, tránh lỗi "page has expired"
+      if (swapsSinceReload >= 8 || (lastPageLoadAt > 0 && Date.now() - lastPageLoadAt > 5 * 60 * 1000)) {
+        needPageReload = true;
+      }
+
       let attempt = 0;
+      let expiredRetries = 0;
       while (attempt < maxAttempts) {
         if (cancelRequested) break;
         let shouldRetry = false;
         let freeRetry = false;
+        let customDelaySec = 0;
         let attemptError = null;
+
+        // Nghỉ nhịp tối thiểu 2.5s giữa 2 ảnh liên tiếp để tránh server aifaceswap báo "request repeated"
+        if (!needPageReload && lastSwapDoneAt > 0) {
+          const elapsed = Date.now() - lastSwapDoneAt;
+          if (elapsed < 2500) {
+            await new Promise((r) => setTimeout(r, 2500 - elapsed));
+            if (cancelRequested) break;
+          }
+        }
 
         statusLog = needPageReload
           ? `Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${targets.length}...`
@@ -1216,6 +1298,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
             if (cancelRequested) break;
             needPageReload = false;
             needSourceUpload = true;
+            swapsSinceReload = 0;
           }
 
           statusLog = `Đang nạp ảnh ${i + 1}/${targets.length} lên web...`;
@@ -1279,14 +1362,29 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                   'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản.';
                 hitLimitOrAuth = true;
                 break;
-              } else if (st === 'OVERLOADED') {
-                pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
+              } else if (st === 'PAGE_EXPIRED') {
+                pollError = 'Phiên trang đã hết hạn (page has expired) — đang tải lại trang...';
                 needPageReload = true;
+                needSourceUpload = true;
                 shouldRetry = true;
+                customDelaySec = 2;
+                if (expiredRetries < 2) {
+                  expiredRetries++;
+                  freeRetry = true;
+                }
+                break;
+              } else if (st === 'REQUEST_REPEATED' || st === 'OVERLOADED') {
+                pollError = `Web tạm chặn lặp yêu cầu (${poll.message || 'request repeated'}) — đang chờ và thử lại...`;
+                needPageReload = true;
+                needSourceUpload = true;
+                shouldRetry = true;
+                customDelaySec = attempt === 0 ? 6 : 10;
                 break;
               } else if (st === 'SWAL' || st === 'ERROR') {
                 pollError = String(poll.message || 'Lỗi từ trang web');
                 needPageReload = true;
+                shouldRetry = true;
+                customDelaySec = 4;
                 break;
               } else if (st === 'RESULT_VISIBLE') {
                 const foundUrl = String(poll.url || '');
@@ -1310,6 +1408,8 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
             }
 
             if (resultImgUrl) {
+              swapsSinceReload++;
+              lastSwapDoneAt = Date.now();
               if (pendingSaves.length >= 3) {
                 await pendingSaves.shift();
               }
@@ -1332,11 +1432,20 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
         }
 
         if (cancelRequested) break;
-        if (freeRetry && shouldRetry) continue;
+        if (freeRetry && shouldRetry) {
+          if (customDelaySec > 0) {
+            statusLog = attemptError || `Đang làm mới trang cho ảnh ${i + 1}...`;
+            broadcastState();
+            for (let w = 0; w < customDelaySec && !cancelRequested; w++) {
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+          }
+          continue;
+        }
 
         if (shouldRetry && attempt + 1 < maxAttempts) {
-          const delaySec = attempt === 0 ? 4 : 7;
-          statusLog = `Ảnh ${i + 1} gặp lỗi tạm thời — tự thử lại lần ${attempt + 1}/${maxAttempts - 1}...`;
+          const delaySec = customDelaySec || (attempt === 0 ? 4 : 7);
+          statusLog = `${attemptError || `Ảnh ${i + 1} gặp lỗi tạm thời`} (thử lại ${attempt + 1}/${maxAttempts - 1} sau ${delaySec}s)...`;
           broadcastState();
           for (let w = 0; w < delaySec && !cancelRequested; w++) {
             await new Promise((r) => setTimeout(r, 1000));

@@ -705,6 +705,8 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
   try {
     let prefetched = null;
     let prefetchedIdx = -1;
+    let lastSwapDoneAt = 0;
+    const maxAttempts = localState.prefs.autoRetry ? 3 : 1;
 
     for (let pos = 0; pos < indicesToRun.length; pos++) {
       const i = indicesToRun[pos];
@@ -712,109 +714,150 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
       const itemStart = Date.now();
       localState.targets[i].status = 'processing';
       localState.targets[i].errorMessage = null;
-      localState.statusLog = `Đang nạp ảnh ${i + 1}/${localState.targets.length}...`;
       emitLocalState();
 
-      const targetB64 =
-        prefetchedIdx === i && prefetched
-          ? await prefetched
-          : await blobToBase64(localState.targets[i].file);
-      prefetched = null;
-      prefetchedIdx = -1;
+      let itemDispatched = false;
+      let finalErr = null;
 
-      const startRes = await callBridge('START_SWAP', {
-        targetB64,
-        targetName: localState.targets[i].name || `target_${i}.jpg`,
-        targetMime: localState.targets[i].file.type || 'image/jpeg',
-        sourceB64: needSourceUpload ? sourceB64 : '',
-        sourceName: localState.sourceFace.name || 'source.jpg',
-        sourceMime,
-        forceUploadSource: needSourceUpload,
-      });
-
-      if (!startRes || !startRes.ok) {
-        if (startRes && startRes.code === 'NEED_SOURCE_REUPLOAD') {
-          needSourceUpload = true;
-          pos--;
-          continue;
-        }
-        localState.targets[i].status = 'error';
-        localState.targets[i].errorMessage = startRes?.message || 'Lỗi nạp ảnh';
-        localState.runProcessedCount++;
-        emitLocalState();
-        continue;
-      }
-
-      needSourceUpload = false;
-      if (pos + 1 < indicesToRun.length) {
-        const nextIdx = indicesToRun[pos + 1];
-        prefetchedIdx = nextIdx;
-        prefetched = blobToBase64(localState.targets[nextIdx].file);
-      }
-
-      localState.statusLog = `AI đang xử lý ảnh ${i + 1}/${localState.targets.length}...`;
-      emitLocalState();
-
-      const prevUrl = startRes.prevUrl || '';
-      let sawTransition = !prevUrl;
-      let resultUrl = null;
-      let errMsg = null;
-
-      for (let sec = 0; sec < 90; sec++) {
-        await new Promise((r) => setTimeout(r, 1000));
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
         if (localState.cancelRequested) break;
-        const poll = await callBridge('POLL_SWAP', {
-          prevUrl,
-          autoConfirmCredits: localState.prefs.autoUseCredits,
+        if (lastSwapDoneAt > 0) {
+          const elapsed = Date.now() - lastSwapDoneAt;
+          if (elapsed < 2500) {
+            await new Promise((r) => setTimeout(r, 2500 - elapsed));
+            if (localState.cancelRequested) break;
+          }
+        }
+
+        localState.statusLog = `Đang nạp ảnh ${i + 1}/${localState.targets.length}...`;
+        emitLocalState();
+
+        const targetB64 =
+          prefetchedIdx === i && prefetched
+            ? await prefetched
+            : await blobToBase64(localState.targets[i].file);
+        prefetched = null;
+        prefetchedIdx = -1;
+
+        const startRes = await callBridge('START_SWAP', {
+          targetB64,
+          targetName: `target_${i}_${Date.now()}.jpg`,
+          targetMime: localState.targets[i].file.type || 'image/jpeg',
+          sourceB64: needSourceUpload ? sourceB64 : '',
+          sourceName: `source_${Date.now()}.jpg`,
+          sourceMime,
+          forceUploadSource: needSourceUpload,
         });
-        const st = poll?.status || 'RUNNING';
-        if (st === 'RESULT_VISIBLE' && poll.url && (poll.isNew || sawTransition)) {
-          resultUrl = poll.url;
+
+        if (!startRes || !startRes.ok) {
+          if (startRes && startRes.code === 'NEED_SOURCE_REUPLOAD') {
+            needSourceUpload = true;
+            attempt--;
+            continue;
+          }
+          finalErr = startRes?.message || 'Lỗi nạp ảnh';
+          if (attempt + 1 < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 4000));
+            continue;
+          }
           break;
         }
-        if (st === 'OUT_OF_CREDITS' || st === 'NEED_LOGIN') {
-          if (localState.prefs.autoSwitchAccount && localState.savedAccounts.length > 0) {
-            if (localState.account.key) exhaustedKeys.add(localState.account.key);
-            const syncAll = await callBridge('CHECK_ALL');
-            applyLocalAccountSync(syncAll);
-            const cand = localState.savedAccounts.find(
-              (a) => !a.expired && !exhaustedKeys.has(a.key) && (a.points + a.freePoints > 0 || !a.claimedPoints)
-            );
-            if (cand) {
-              const sw = await callBridge('SWITCH_ACCOUNT', { key: cand.key });
-              if (sw && sw.ok) {
-                if (sw.sync) applyLocalAccountSync(sw.sync);
-                needSourceUpload = true;
-                pos--;
-                errMsg = '__RETRY_SWITCHED__';
-                break;
+
+        needSourceUpload = false;
+        if (pos + 1 < indicesToRun.length) {
+          const nextIdx = indicesToRun[pos + 1];
+          prefetchedIdx = nextIdx;
+          prefetched = blobToBase64(localState.targets[nextIdx].file);
+        }
+
+        localState.statusLog = `AI đang xử lý ảnh ${i + 1}/${localState.targets.length}...`;
+        emitLocalState();
+
+        const prevUrl = startRes.prevUrl || '';
+        let sawTransition = !prevUrl;
+        let resultUrl = null;
+        let errMsg = null;
+        let retryDelaySec = 0;
+
+        for (let sec = 0; sec < 90; sec++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          if (localState.cancelRequested) break;
+          const poll = await callBridge('POLL_SWAP', {
+            prevUrl,
+            autoConfirmCredits: localState.prefs.autoUseCredits,
+          });
+          const st = poll?.status || 'RUNNING';
+          if (st === 'RESULT_VISIBLE' && poll.url && (poll.isNew || sawTransition)) {
+            resultUrl = poll.url;
+            break;
+          }
+          if (st === 'OUT_OF_CREDITS' || st === 'NEED_LOGIN') {
+            if (localState.prefs.autoSwitchAccount && localState.savedAccounts.length > 0) {
+              if (localState.account.key) exhaustedKeys.add(localState.account.key);
+              const syncAll = await callBridge('CHECK_ALL');
+              applyLocalAccountSync(syncAll);
+              const cand = localState.savedAccounts.find(
+                (a) => !a.expired && !exhaustedKeys.has(a.key) && (a.points + a.freePoints > 0 || !a.claimedPoints)
+              );
+              if (cand) {
+                const sw = await callBridge('SWITCH_ACCOUNT', { key: cand.key });
+                if (sw && sw.ok) {
+                  if (sw.sync) applyLocalAccountSync(sw.sync);
+                  needSourceUpload = true;
+                  errMsg = '__RETRY_SWITCHED__';
+                  break;
+                }
               }
             }
+            hitLimit = true;
+            errMsg = st === 'NEED_LOGIN' ? 'Hết lượt khách miễn phí — hãy đăng nhập.' : 'Hết credits.';
+            break;
           }
-          hitLimit = true;
-          errMsg = st === 'NEED_LOGIN' ? 'Hết lượt khách miễn phí — hãy đăng nhập.' : 'Hết credits.';
+          if (st === 'PAGE_EXPIRED' || st === 'REQUEST_REPEATED' || st === 'OVERLOADED') {
+            errMsg = poll.message || st;
+            retryDelaySec = st === 'PAGE_EXPIRED' ? 4 : 7;
+            needSourceUpload = true;
+            break;
+          }
+          if (st === 'ERROR') {
+            errMsg = poll.message || 'Lỗi từ aifaceswap.io';
+            retryDelaySec = 4;
+            break;
+          }
+          if (poll?.wrapperVisible === false) sawTransition = true;
+          if (poll?.progress) {
+            localState.statusLog = `Ảnh ${i + 1}/${localState.targets.length}: ${poll.progress}`;
+            emitLocalState();
+          }
+        }
+
+        if (localState.cancelRequested) break;
+        if (errMsg === '__RETRY_SWITCHED__') {
+          attempt--;
+          continue;
+        }
+        if (resultUrl) {
+          lastSwapDoneAt = Date.now();
+          if (pendingSaves.length >= 3) await pendingSaves.shift();
+          pendingSaves.push(downloadAndSave(i, resultUrl, itemStart));
+          itemDispatched = true;
           break;
         }
-        if (st === 'ERROR' || st === 'OVERLOADED') {
-          errMsg = poll.message || 'Lỗi từ aifaceswap.io';
-          break;
-        }
-        if (poll?.wrapperVisible === false) sawTransition = true;
-        if (poll?.progress) {
-          localState.statusLog = `Ảnh ${i + 1}/${localState.targets.length}: ${poll.progress}`;
+        finalErr = errMsg || 'Quá thời gian chờ (90s)';
+        if (hitLimit) break;
+        if (retryDelaySec > 0 && attempt + 1 < maxAttempts) {
+          localState.statusLog = `${finalErr} — thử lại sau ${retryDelaySec}s...`;
           emitLocalState();
+          await new Promise((r) => setTimeout(r, retryDelaySec * 1000));
+          continue;
         }
+        break;
       }
 
-      if (errMsg === '__RETRY_SWITCHED__') continue;
       if (localState.cancelRequested) break;
-
-      if (resultUrl) {
-        if (pendingSaves.length >= 3) await pendingSaves.shift();
-        pendingSaves.push(downloadAndSave(i, resultUrl, itemStart));
-      } else {
+      if (!itemDispatched) {
         localState.targets[i].status = 'error';
-        localState.targets[i].errorMessage = errMsg || 'Quá thời gian chờ (90s)';
+        localState.targets[i].errorMessage = finalErr || 'Lỗi không rõ';
         localState.statusLog = localState.targets[i].errorMessage;
         localState.runProcessedCount++;
         emitLocalState();

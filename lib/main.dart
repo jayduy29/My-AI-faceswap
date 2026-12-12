@@ -2301,6 +2301,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           return JSON.stringify({ ok: false, code: 'BUTTON_DISABLED', message: 'Nút Start đang bị khóa' });
         }
 
+        // Xóa các thông báo toast lỗi cũ còn sót trên DOM trước khi bấm Start
+        document.querySelectorAll('.el-message').forEach((m) => m.remove());
+        window.__fsLastCreditConfirmAt = 0;
+
         startBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
         await sleep(150);
         startBtn.click();
@@ -2359,6 +2363,30 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           const st = window.getComputedStyle(el);
           return st.display !== 'none' && st.visibility !== 'hidden';
         }
+        function classifyTransient(text) {
+          const lower = String(text || '').toLowerCase();
+          if (
+            lower.includes('page has expired') ||
+            lower.includes('token mismatch') ||
+            lower.includes('csrf') ||
+            lower.includes('page expired')
+          ) {
+            return 'PAGE_EXPIRED';
+          }
+          if (
+            lower.includes('request repeated') ||
+            lower.includes('repeated request') ||
+            lower.includes('too many request') ||
+            lower.includes('frequently') ||
+            lower.includes('please wait') ||
+            lower.includes('busy') ||
+            lower.includes('overloaded') ||
+            lower.includes('try again later')
+          ) {
+            return 'REQUEST_REPEATED';
+          }
+          return null;
+        }
 
         // 0. Kiểm tra modal nạp credits hoặc modal yêu cầu đăng nhập
         const priceModal = document.getElementById('price-modal');
@@ -2392,7 +2420,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
           if (isLoggedIn && (lower.includes('consume your credits') || confirmText.includes('continue use'))) {
             if (autoConfirmCredits && confirmBtn) {
-              confirmBtn.click();
+              const now = Date.now();
+              if (!window.__fsLastCreditConfirmAt || now - window.__fsLastCreditConfirmAt > 4000) {
+                window.__fsLastCreditConfirmAt = now;
+                confirmBtn.click();
+              }
               return JSON.stringify({
                 status: 'RUNNING',
                 progress: 'Đang dùng credits tài khoản để tiếp tục...'
@@ -2409,8 +2441,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               message: combined
             });
           }
-          if (lower.includes('overloaded')) {
-            return JSON.stringify({ status: 'OVERLOADED', message: combined });
+          const transient = classifyTransient(combined);
+          if (transient) {
+            if (confirmBtn) confirmBtn.click();
+            return JSON.stringify({ status: transient, message: combined });
           }
           return JSON.stringify({ status: 'SWAL', message: combined });
         }
@@ -2419,7 +2453,14 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         const errToast = document.querySelector('.el-message--error .el-message__content');
         if (errToast && isVisible(errToast.closest('.el-message'))) {
           const msg = (errToast.innerText || '').trim();
-          if (msg) return JSON.stringify({ status: 'ERROR', message: msg });
+          if (msg) {
+            const transient = classifyTransient(msg);
+            if (transient) {
+              errToast.closest('.el-message')?.remove();
+              return JSON.stringify({ status: transient, message: msg });
+            }
+            return JSON.stringify({ status: 'ERROR', message: msg });
+          }
         }
 
         // 3. Kiểm tra ảnh kết quả trong .result-wrapper
@@ -2638,6 +2679,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
       Future<_PreparedTarget>? prefetchedNext;
       int? prefetchedIdx;
+      int swapsSinceReload = 0;
+      DateTime? lastPageLoadedAt;
+      DateTime? lastSwapDoneAt;
 
       for (int pos = 0; pos < indicesToRun.length; pos++) {
         final int i = indicesToRun[pos];
@@ -2655,7 +2699,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           _targets[i].errorMessage = null;
         });
 
+        // Chủ động tải lại trang định kỳ (mỗi 8 ảnh hoặc sau 5 phút) để làm mới CSRF token, tránh "page has expired"
+        if (swapsSinceReload >= 8 ||
+            (lastPageLoadedAt != null &&
+                DateTime.now().difference(lastPageLoadedAt).inMinutes >= 5)) {
+          needPageReload = true;
+        }
+
         int attempt = 0;
+        int expiredRetries = 0;
         while (attempt < maxAttempts) {
           if (!mounted || !_isRunning) {
             wasCancelledByUser = true;
@@ -2664,7 +2716,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
           bool shouldRetry = false;
           bool freeRetry = false;
+          int customDelaySec = 0;
           String? attemptError;
+
+          // Nghỉ nhịp tối thiểu 2.5s giữa 2 ảnh liên tiếp để tránh server báo "request repeated"
+          if (!needPageReload && lastSwapDoneAt != null) {
+            final int elapsedMs =
+                DateTime.now().difference(lastSwapDoneAt).inMilliseconds;
+            if (elapsedMs < 2500) {
+              await Future.delayed(Duration(milliseconds: 2500 - elapsedMs));
+              if (!mounted || !_isRunning) {
+                wasCancelledByUser = true;
+                break;
+              }
+            }
+          }
 
           setState(() {
             _statusLog = needPageReload
@@ -2681,6 +2747,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               }
               needPageReload = false;
               needSourceUpload = true;
+              swapsSinceReload = 0;
+              lastPageLoadedAt = DateTime.now();
             }
 
             final _PreparedTarget prepared =
@@ -2698,12 +2766,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             setState(() => _statusLog =
                 'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
 
+            final int tsNow = DateTime.now().millisecondsSinceEpoch;
             final Map<String, dynamic> startRes = await _injectAndStartSwap(
               targetB64: prepared.base64,
-              targetName: 'target_$i.${prepared.fmt.ext}',
+              targetName: 'target_${i}_$tsNow.${prepared.fmt.ext}',
               targetMime: prepared.fmt.mime,
               sourceB64: needSourceUpload ? sourceBase64 : '',
-              sourceName: 'source.${sourceFmt.ext}',
+              sourceName: 'source_$tsNow.${sourceFmt.ext}',
               sourceMime: sourceFmt.mime,
               forceUploadSource: needSourceUpload,
             );
@@ -2798,15 +2867,33 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản để chạy tiếp bằng điểm của bạn.';
                   hitLimitOrAuth = true;
                   break;
-                } else if (status == 'OVERLOADED') {
-                  pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
+                } else if (status == 'PAGE_EXPIRED') {
+                  pollError =
+                      'Phiên trang đã hết hạn (page has expired) — đang tải lại trang...';
                   needPageReload = true;
+                  needSourceUpload = true;
                   shouldRetry = true;
+                  customDelaySec = 2;
+                  if (expiredRetries < 2) {
+                    expiredRetries++;
+                    freeRetry = true;
+                  }
+                  break;
+                } else if (status == 'REQUEST_REPEATED' ||
+                    status == 'OVERLOADED') {
+                  pollError =
+                      'Web tạm chặn lặp yêu cầu (${poll['message'] ?? 'request repeated'}) — đang chờ và thử lại...';
+                  needPageReload = true;
+                  needSourceUpload = true;
+                  shouldRetry = true;
+                  customDelaySec = attempt == 0 ? 6 : 10;
                   break;
                 } else if (status == 'SWAL' || status == 'ERROR') {
                   pollError =
                       (poll['message'] ?? 'Lỗi từ trang web').toString();
                   needPageReload = true;
+                  shouldRetry = true;
+                  customDelaySec = 4;
                   break;
                 } else if (status == 'RESULT_VISIBLE') {
                   final String foundUrl = (poll['url'] ?? '').toString();
@@ -2838,6 +2925,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               }
 
               if (resultImgUrl != null) {
+                swapsSinceReload++;
+                lastSwapDoneAt = DateTime.now();
                 // Giới hạn tối đa 3 tác vụ tải/lưu chạy nền song song để tiết kiệm RAM
                 if (pendingSaves.length >= 3) {
                   await pendingSaves.removeAt(0);
@@ -2874,14 +2963,29 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           }
 
           if (freeRetry && shouldRetry) {
+            if (customDelaySec > 0) {
+              setState(() {
+                _statusLog =
+                    attemptError ?? 'Đang làm mới trang cho ảnh ${i + 1}...';
+              });
+              for (int w = 0; w < customDelaySec; w++) {
+                await Future.delayed(const Duration(seconds: 1));
+                if (!mounted || !_isRunning) {
+                  wasCancelledByUser = true;
+                  break;
+                }
+              }
+              if (wasCancelledByUser) break;
+            }
             continue;
           }
 
           if (shouldRetry && attempt + 1 < maxAttempts) {
-            final int delaySec = attempt == 0 ? 4 : 7;
+            final int delaySec =
+                customDelaySec > 0 ? customDelaySec : (attempt == 0 ? 4 : 7);
             setState(() {
               _statusLog =
-                  'Ảnh ${i + 1} gặp lỗi tạm thời — tự thử lại lần ${attempt + 1}/${maxAttempts - 1}...';
+                  '${attemptError ?? 'Ảnh ${i + 1} gặp lỗi tạm thời'} (thử lại ${attempt + 1}/${maxAttempts - 1} sau ${delaySec}s)...';
             });
             for (int w = 0; w < delaySec; w++) {
               await Future.delayed(const Duration(seconds: 1));

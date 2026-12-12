@@ -292,11 +292,23 @@
         (b.innerText || '').toLowerCase().includes('swap')
       );
       if (!btn || btn.disabled) return { ok: false, code: 'NO_BUTTON', message: 'Nút Start chưa sẵn sàng' };
+      document.querySelectorAll('.el-message').forEach((m) => m.remove());
+      window.__fsLastCreditConfirmAt = 0;
       btn.click();
       return { ok: true, prevUrl };
     }
 
     if (action === 'POLL_SWAP') {
+      const classifyTransient = (raw) => {
+        const lower = String(raw || '').toLowerCase();
+        if (lower.includes('page has expired') || lower.includes('token mismatch') || lower.includes('csrf') || lower.includes('page expired')) {
+          return 'PAGE_EXPIRED';
+        }
+        if (lower.includes('request repeated') || lower.includes('repeated request') || lower.includes('too many request') || lower.includes('frequently') || lower.includes('please wait') || lower.includes('busy') || lower.includes('overloaded')) {
+          return 'REQUEST_REPEATED';
+        }
+        return null;
+      };
       const priceModal = document.getElementById('price-modal');
       if (priceModal && priceModal.classList.contains('show') && isVisible(priceModal))
         return { status: 'OUT_OF_CREDITS' };
@@ -315,14 +327,34 @@
           (getStore() && getStore().id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token'))
         );
         if (isLoggedIn && text.includes('consume your credits') && payload.autoConfirmCredits && confirmBtn) {
-          confirmBtn.click();
+          const now = Date.now();
+          if (!window.__fsLastCreditConfirmAt || now - window.__fsLastCreditConfirmAt > 4000) {
+            window.__fsLastCreditConfirmAt = now;
+            confirmBtn.click();
+          }
           return { status: 'RUNNING', progress: 'Đang dùng credits...' };
         }
         if (text.includes('insufficient') || text.includes('buy credit')) return { status: 'OUT_OF_CREDITS' };
         if (text.includes('daily limit') || text.includes('free quota') || text.includes('sign in'))
           return { status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN' };
-        if (text.includes('overloaded')) return { status: 'OVERLOADED' };
+        const transient = classifyTransient(text);
+        if (transient) {
+          if (confirmBtn) confirmBtn.click();
+          return { status: transient, message: text };
+        }
         return { status: 'ERROR', message: text };
+      }
+      const errToast = document.querySelector('.el-message--error .el-message__content');
+      if (errToast && isVisible(errToast.closest('.el-message'))) {
+        const msg = (errToast.innerText || '').trim();
+        if (msg) {
+          const transient = classifyTransient(msg);
+          if (transient) {
+            errToast.closest('.el-message')?.remove();
+            return { status: transient, message: msg };
+          }
+          return { status: 'ERROR', message: msg };
+        }
       }
       const found = getResultUrl();
       if (found) return { status: 'RESULT_VISIBLE', url: found, isNew: found !== payload.prevUrl };
