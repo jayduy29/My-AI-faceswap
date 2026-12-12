@@ -266,23 +266,23 @@
   <div id="modal-bridge" class="modal hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Chạy trực tiếp trên trình duyệt (không cần máy chủ)</h3>
+        <h3>Kết nối tab aifaceswap.io (không cần máy chủ)</h3>
         <button class="icon-btn modal-close" data-close="modal-bridge">✕</button>
       </div>
       <div class="modal-body">
         <p style="margin:0;font-size:13px;line-height:1.5;color:#d1d5db">
-          Trang GitHub Pages này chạy <b>100% trên trình duyệt</b> (không cần cài Node.js hay bật máy chủ).
-          Để ghép ảnh tự động trên <code>aifaceswap.io</code>:
+          <b>Trên điện thoại (Samsung Internet / Chrome):</b>
         </p>
         <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.6;color:#d1d5db">
-          <li>Bấm <b>Mở aifaceswap.io</b> bên dưới (giữ nguyên tab này mở).</li>
-          <li>Cài 1 lần bằng <b>Tampermonkey</b> (bấm <b>Tải Userscript</b>) hoặc bấm <b>Sao chép Bridge Script</b> rồi dán vào Console (F12) ở tab <code>aifaceswap.io</code>.</li>
-          <li>Tab <code>aifaceswap.io</code> sẽ tự kết nối với trang này — từ đó bấm <b>Bắt đầu ghép ảnh</b> là chạy hoàn toàn tự động!</li>
+          <li>Bấm <b>Sao chép Bookmarklet</b> bên dưới.</li>
+          <li>Lưu 1 dấu trang (Bookmark) bất kỳ trong Samsung Internet → sửa <b>Tên</b> thành <code>FS</code>, sửa <b>URL</b> thành đoạn vừa sao chép → <b>Lưu</b> (chỉ làm 1 lần).</li>
+          <li>Bấm <b>Mở aifaceswap.io</b> → ở tab đó chạm vào thanh địa chỉ, gõ <code>FS</code> rồi bấm vào dấu trang <code>FS</code> → sẽ hiện thông báo <b>Đã kết nối</b>!</li>
         </ol>
         <div class="row-gap wrap">
-          <button id="btn-open-target-tab" class="btn-primary">Mở aifaceswap.io</button>
-          <button id="btn-copy-bridge" class="btn-secondary">Sao chép Bridge Script</button>
+          <button id="btn-copy-bookmarklet" class="btn-primary">Sao chép Bookmarklet (Samsung/Mobile)</button>
+          <button id="btn-open-target-tab" class="btn-secondary">Mở aifaceswap.io</button>
           <button id="btn-download-userscript" class="btn-secondary">Tải Userscript (.user.js)</button>
+          <button id="btn-copy-bridge" class="btn-text">Sao chép Console Script</button>
         </div>
         <div id="bridge-modal-msg" class="msg-text hidden"></div>
       </div>

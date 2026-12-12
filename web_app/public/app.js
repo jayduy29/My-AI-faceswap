@@ -1392,10 +1392,22 @@ document.querySelectorAll('.modal').forEach((m) => {
 });
 
 // Zero-server bridge modal buttons
+$('btn-copy-bookmarklet').onclick = async () => {
+  const base = location.href.replace(/[#?].*$/, '').replace(/\/[^/]*$/, '/');
+  const code = `javascript:(()=>{const s=document.createElement('script');s.src='${base}bridge.js?t='+Date.now();document.head.appendChild(s);})();`;
+  try {
+    await navigator.clipboard.writeText(code);
+  } catch (_) {
+    prompt('Sao chép đoạn mã Bookmarklet này:', code);
+  }
+  const msg = $('bridge-modal-msg');
+  msg.textContent = 'Đã sao chép Bookmarklet! Hãy dán vào ô URL của 1 dấu trang tên "FS" trong Samsung Internet.';
+  msg.classList.remove('hidden');
+};
 $('btn-open-target-tab').onclick = () => {
   workerWin = window.open(TARGET_ORIGIN, 'aifaceswap_worker');
   const msg = $('bridge-modal-msg');
-  msg.textContent = 'Đã mở tab aifaceswap.io. Nếu đã cài Userscript, tab sẽ tự kết nối trong vài giây!';
+  msg.textContent = 'Đã mở tab aifaceswap.io. Ở tab đó hãy gõ "FS" trên thanh địa chỉ và chạm dấu trang FS!';
   msg.classList.remove('hidden');
 };
 $('btn-copy-bridge').onclick = async () => {
