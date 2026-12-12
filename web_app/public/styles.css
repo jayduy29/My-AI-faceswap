@@ -209,7 +209,12 @@ body {
   padding: 10px 12px;
 }
 .status-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
-.status-text { font-size: 13px; color: var(--text); }
+.status-text {
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .eta-badge {
   font-size: 11px;
   background: var(--primary-soft);

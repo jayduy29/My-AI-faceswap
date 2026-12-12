@@ -248,7 +248,13 @@ async function ensureBrowser({ headless = true } = {}) {
         headless,
         userAgent: MOBILE_UA,
         viewport: { width: 430, height: 900 },
-        args: ['--disable-blink-features=AutomationControlled'],
+        args: [
+          '--disable-blink-features=AutomationControlled',
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+        ],
       }
     );
     browserContext.on('close', () => {
