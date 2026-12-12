@@ -2,7 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>FaceSwap Auto — Web</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -12,7 +12,7 @@
       <div class="brand-badge">FS</div>
       <div>
         <h1>FaceSwap Auto</h1>
-        <p class="subtitle">Phiên bản Web v2.4 • đồng bộ với App</p>
+        <p class="subtitle">Phiên bản Web v2.5 • đồng bộ với App</p>
       </div>
     </div>
 
@@ -21,16 +21,16 @@
         <span id="bridge-dot" class="dot dot-off"></span>
         <span id="bridge-label">Kết nối aifaceswap.io</span>
       </button>
-      <button id="btn-account" class="chip-btn" title="Quản lý tài khoản">
-        <span id="account-chip-label">Tài khoản</span>
+      <button id="btn-account" class="chip-btn account-chip" title="Quản lý tài khoản">
+        <span id="account-chip-label">Đăng nhập</span>
       </button>
       <button id="btn-settings" class="icon-btn" title="Cài đặt batch & thư mục lưu">⚙️</button>
     </div>
   </header>
 
-  <nav class="tabs">
+  <nav class="tabs desktop-tabs">
     <button class="tab active" data-tab="swap">Ghép ảnh hàng loạt</button>
-    <button class="tab" data-tab="gallery">Thư viện (<span id="gallery-count">0</span>)</button>
+    <button class="tab" data-tab="gallery">Bộ sưu tập (<span id="gallery-count">0</span>)</button>
   </nav>
 
   <main class="container">
@@ -50,11 +50,12 @@
             </div>
           </div>
 
-          <div id="face-dropzone" class="face-card">
+          <div id="face-dropzone" class="face-card" title="Chạm để chọn hoặc đổi ảnh khuôn mặt gốc">
             <img id="face-preview" alt="Khuôn mặt gốc" class="hidden" />
+            <button id="btn-face-zoom" class="face-zoom-btn hidden" type="button" title="Xem phóng to khuôn mặt gốc">🔍</button>
             <div id="face-placeholder" class="placeholder">
               Chưa chọn ảnh khuôn mặt<br />
-              <span>Bấm "Chọn mặt" hoặc kéo thả ảnh vào đây</span>
+              <span>Chạm vào đây, bấm "Chọn mặt" hoặc kéo thả ảnh</span>
             </div>
           </div>
 
@@ -64,20 +65,27 @@
           </div>
 
           <div class="status-box">
-            <div class="status-row">
-              <span id="status-log" class="status-text">Sẵn sàng</span>
+            <div id="progress-meta" class="progress-meta hidden">
+              <span id="progress-label" class="progress-label">Tiến độ: 0/0 (0%)</span>
               <span id="status-eta" class="eta-badge hidden"></span>
             </div>
             <div class="progress-track">
               <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
             </div>
+            <div class="status-row">
+              <span id="status-log" class="status-text">Sẵn sàng</span>
+            </div>
           </div>
+
+          <button id="btn-need-login" class="btn-amber hidden" type="button">
+            Đăng nhập tài khoản để chạy tiếp
+          </button>
 
           <div class="action-row">
             <button id="btn-start" class="btn-primary" disabled>Bắt đầu ghép ảnh</button>
-            <button id="btn-retry-errors" class="btn-secondary hidden">Thử lại ảnh lỗi</button>
-            <button id="btn-download-batch" class="btn-secondary hidden">⬇ Tải tất cả (<span id="batch-done-count">0</span>)</button>
-            <button id="btn-stop" class="btn-danger hidden">Dừng</button>
+            <button id="btn-retry-errors" class="btn-orange hidden">Chạy lại ảnh lỗi</button>
+            <button id="btn-download-batch" class="btn-outline-primary hidden">⬇ Tải tất cả (<span id="batch-done-count">0</span>)</button>
+            <button id="btn-stop" class="btn-danger hidden">Dừng lại</button>
           </div>
         </div>
 
@@ -86,12 +94,12 @@
           <div class="panel-header">
             <div>
               <h2>2. Danh sách ảnh (<span id="target-count-label">0/100</span>)</h2>
-              <button id="btn-folder-hint" class="folder-hint">
+              <button id="btn-folder-hint" class="folder-hint" type="button">
                 📁 Lưu: output/<span id="album-display">AIFaceSwap_Auto</span>
               </button>
             </div>
             <div class="row-gap">
-              <button id="btn-clear-targets" class="btn-text danger hidden">Xóa hết</button>
+              <button id="btn-clear-targets" class="btn-text danger hidden" type="button">Xóa hết</button>
               <label id="lbl-append-targets" class="btn-text file-trigger hidden">
                 + Thêm ảnh
                 <input id="input-targets-append" type="file" accept="image/*" multiple hidden />
@@ -117,57 +125,93 @@
     <!-- TAB 2: GALLERY -->
     <section id="tab-gallery" class="tab-panel">
       <div class="panel">
-        <div class="panel-header">
-          <div class="row-gap wrap">
-            <h2>Thư viện ảnh đã ghép</h2>
-            <select id="gallery-folder-filter" class="select-dark">
-              <option value="">Tất cả thư mục</option>
-            </select>
+        <!-- Normal gallery header -->
+        <div id="gallery-header-normal" class="panel-header">
+          <div>
+            <h2>Bộ sưu tập ảnh đã ghép</h2>
+            <div class="gallery-sub-hint">Chạm để xem & vuốt • Nhấn giữ để chọn nhiều ảnh</div>
           </div>
           <div class="row-gap wrap">
-            <button id="btn-gallery-download-selected" class="btn-secondary hidden">
-              ⬇ Tải đã chọn (<span id="selected-download-count">0</span>)
-            </button>
-            <button id="btn-gallery-download-all" class="btn-primary hidden" style="flex:0 0 auto">
+            <button id="btn-gallery-download-all" class="btn-primary hidden" style="flex:0 0 auto" type="button">
               ⬇ Tải tất cả (<span id="gallery-visible-count">0</span>)
             </button>
-            <button id="btn-gallery-delete-selected" class="btn-text danger hidden">
-              Xóa đã chọn (<span id="selected-count">0</span>)
+            <button id="btn-gallery-select-mode" class="btn-secondary hidden" type="button">
+              ☑ Chọn nhiều
             </button>
-            <button id="btn-gallery-refresh" class="btn-text">Làm mới</button>
+            <button id="btn-gallery-refresh" class="btn-text" type="button">Làm mới</button>
           </div>
         </div>
+
+        <!-- Selection mode header -->
+        <div id="gallery-header-select" class="panel-header select-mode-bar hidden">
+          <div class="row-gap">
+            <button id="btn-gallery-exit-select" class="icon-btn" type="button" title="Thoát chọn nhiều">✕</button>
+            <h2>Đã chọn <span id="selected-header-count">0</span> ảnh</h2>
+          </div>
+          <div class="row-gap">
+            <button id="btn-gallery-select-all" class="btn-text" type="button">Chọn tất cả</button>
+          </div>
+        </div>
+
+        <!-- Folder Filter Chips (synced with Flutter ChoiceChip row) -->
+        <div id="gallery-folder-chips" class="folder-chips-row hidden"></div>
+
         <div id="gallery-empty" class="placeholder">Chưa có ảnh kết quả nào trong thư mục output</div>
         <div id="gallery-grid" class="thumb-grid gallery-grid hidden"></div>
+
+        <!-- Selection mode sticky action bar -->
+        <div id="gallery-selection-bar" class="selection-action-bar hidden">
+          <button id="btn-gallery-download-selected" class="btn-primary" type="button" disabled>
+            ⬇ Tải (<span id="selected-download-count">0</span>)
+          </button>
+          <button id="btn-gallery-share-selected" class="btn-secondary" type="button" disabled>
+            ↗ Chia sẻ
+          </button>
+          <button id="btn-gallery-delete-selected" class="btn-outline-danger" type="button" disabled>
+            🗑 Xóa (<span id="selected-count">0</span>)
+          </button>
+        </div>
       </div>
     </section>
   </main>
+
+  <!-- MOBILE BOTTOM NAVIGATION BAR (synced with Flutter BottomNavigationBar) -->
+  <nav class="mobile-bottom-nav" aria-label="Điều hướng chính">
+    <button class="bottom-nav-btn active" data-tab="swap" type="button">
+      <span class="bottom-nav-icon">✨</span>
+      <span>Tạo ảnh</span>
+    </button>
+    <button class="bottom-nav-btn" data-tab="gallery" type="button">
+      <span class="bottom-nav-icon">🖼️</span>
+      <span>Bộ sưu tập (<span id="mobile-gallery-count">0</span>)</span>
+    </button>
+  </nav>
 
   <!-- MODAL: SETTINGS -->
   <div id="modal-settings" class="modal hidden">
     <div class="modal-card">
       <div class="modal-header">
         <h3>Cài đặt chạy batch & thư mục lưu</h3>
-        <button class="icon-btn modal-close" data-close="modal-settings">✕</button>
+        <button class="icon-btn modal-close" data-close="modal-settings" type="button">✕</button>
       </div>
       <div class="modal-body">
         <div class="field-group">
           <label class="field-label">Số ảnh tối đa mỗi đợt</label>
           <div id="limit-chips" class="chip-group">
-            <button class="chip" data-limit="20">20 ảnh</button>
-            <button class="chip" data-limit="50">50 ảnh</button>
-            <button class="chip" data-limit="100">100 ảnh</button>
-            <button class="chip" data-limit="200">200 ảnh</button>
-            <button class="chip" data-limit="0">Không giới hạn</button>
+            <button class="chip" data-limit="20" type="button">20 ảnh</button>
+            <button class="chip" data-limit="50" type="button">50 ảnh</button>
+            <button class="chip" data-limit="100" type="button">100 ảnh</button>
+            <button class="chip" data-limit="200" type="button">200 ảnh</button>
+            <button class="chip" data-limit="0" type="button">Không giới hạn</button>
           </div>
         </div>
 
         <div class="field-group">
           <label class="field-label">Số ảnh xử lý cùng lúc (song song)</label>
           <div id="concurrency-chips" class="chip-group">
-            <button class="chip" data-concurrency="1">1 ảnh (ổn định nhất)</button>
-            <button class="chip" data-concurrency="2">2 ảnh cùng lúc</button>
-            <button class="chip" data-concurrency="3">3 ảnh cùng lúc (nhanh)</button>
+            <button class="chip" data-concurrency="1" type="button">1 ảnh (ổn định nhất)</button>
+            <button class="chip" data-concurrency="2" type="button">2 ảnh cùng lúc</button>
+            <button class="chip" data-concurrency="3" type="button">3 ảnh cùng lúc (nhanh)</button>
           </div>
         </div>
 
@@ -179,14 +223,30 @@
           <input id="pref-auto-retry" type="checkbox" />
         </label>
 
+        <label class="switch-row">
+          <div>
+            <div>Giữ màn hình luôn sáng khi đang chạy</div>
+            <small>Tránh điện thoại tự tắt màn hình giữa chừng (Wake Lock)</small>
+          </div>
+          <input id="pref-keep-screen-on" type="checkbox" />
+        </label>
+
+        <label class="switch-row">
+          <div>
+            <div>Thông báo khi ghép xong đợt ảnh</div>
+            <small>Phát âm báo nhẹ hoặc thông báo trình duyệt khi hoàn tất</small>
+          </div>
+          <input id="pref-notify-done" type="checkbox" />
+        </label>
+
         <hr class="divider" />
 
         <div class="field-group">
           <label class="field-label">Thư mục lưu ảnh kết quả</label>
           <div id="folder-chips" class="chip-group">
-            <button class="chip" data-folder="defaultRoot">Mặc định</button>
-            <button class="chip" data-folder="byDate">Theo ngày</button>
-            <button class="chip" data-folder="custom">Tùy chỉnh</button>
+            <button class="chip" data-folder="defaultRoot" type="button">Mặc định</button>
+            <button class="chip" data-folder="byDate" type="button">Theo ngày</button>
+            <button class="chip" data-folder="custom" type="button">Tùy chỉnh</button>
           </div>
           <input
             id="pref-custom-folder"
@@ -205,17 +265,17 @@
     <div class="modal-card">
       <div class="modal-header">
         <h3>Quản lý tài khoản aifaceswap.io</h3>
-        <button class="icon-btn modal-close" data-close="modal-account">✕</button>
+        <button class="icon-btn modal-close" data-close="modal-account" type="button">✕</button>
       </div>
       <div class="modal-body">
         <div id="account-summary" class="account-box">Chưa đăng nhập</div>
 
         <div class="row-gap wrap">
-          <button id="btn-acc-refresh" class="btn-secondary">Làm mới</button>
-          <button id="btn-acc-check-all" class="btn-secondary">Kiểm tra tất cả credits</button>
-          <button id="btn-acc-claim" class="btn-primary hidden">Nhận điểm hôm nay</button>
-          <button id="btn-acc-browser" class="btn-secondary">Đăng nhập Google (mở trình duyệt)</button>
-          <button id="btn-acc-logout" class="btn-text danger hidden">Đăng xuất</button>
+          <button id="btn-acc-refresh" class="btn-secondary" type="button">Làm mới</button>
+          <button id="btn-acc-check-all" class="btn-secondary" type="button">Kiểm tra tất cả credits</button>
+          <button id="btn-acc-claim" class="btn-primary hidden" type="button">Nhận điểm hôm nay</button>
+          <button id="btn-acc-browser" class="btn-secondary" type="button">Đăng nhập Google (mở trình duyệt)</button>
+          <button id="btn-acc-logout" class="btn-text danger hidden" type="button">Đăng xuất</button>
         </div>
 
         <form id="form-email-login" class="login-form">
@@ -252,27 +312,121 @@
     </div>
   </div>
 
-  <!-- MODAL: PREVIEW & BEFORE/AFTER COMPARE -->
-  <div id="modal-preview" class="modal hidden">
-    <div class="modal-card modal-wide">
-      <div class="modal-header">
-        <h3 id="preview-title">Xem ảnh kết quả</h3>
+  <!-- MODAL: LIGHTBOX PREVIEW (SWIPE + PINCH/DOUBLE-TAP ZOOM + INTERACTIVE BEFORE/AFTER) -->
+  <div id="modal-preview" class="modal modal-lightbox hidden">
+    <div class="modal-card modal-wide lightbox-card">
+      <div class="modal-header lightbox-header">
+        <div class="preview-title-wrap">
+          <div class="preview-title-row">
+            <h3 id="preview-title">Xem ảnh kết quả</h3>
+            <span id="preview-counter" class="counter-pill hidden">1/1</span>
+          </div>
+          <div id="preview-subtitle" class="preview-subtitle hidden"></div>
+        </div>
         <div class="row-gap">
-          <button id="btn-compare-toggle" class="btn-secondary hidden">So sánh Trước/Sau</button>
-          <a id="btn-preview-download" class="btn-primary" download>Tải về</a>
-          <button class="icon-btn modal-close" data-close="modal-preview">✕</button>
+          <button id="btn-preview-prev" class="icon-btn nav-arrow-btn hidden" type="button" title="Ảnh trước (←)">‹</button>
+          <button id="btn-preview-next" class="icon-btn nav-arrow-btn hidden" type="button" title="Ảnh tiếp theo (→)">›</button>
+          <button class="icon-btn modal-close" data-close="modal-preview" type="button" title="Đóng (Esc)">✕</button>
         </div>
       </div>
+
+      <!-- Segmented Mode Switch: Kết quả (Zoom) vs So sánh Trước/Sau -->
+      <div id="preview-mode-bar" class="preview-mode-bar hidden">
+        <button id="btn-mode-zoom" class="mode-pill active" type="button">Kết quả (Zoom)</button>
+        <button id="btn-mode-compare" class="mode-pill" type="button">So sánh Trước/Sau</button>
+      </div>
+
       <div class="modal-body preview-body">
+        <!-- Single Zoom + Swipe Stage -->
         <div id="preview-single" class="preview-stage">
-          <img id="preview-img" alt="Kết quả" />
-        </div>
-        <div id="preview-compare" class="compare-stage hidden">
-          <img id="compare-after" class="compare-img" alt="Sau" />
-          <div id="compare-before-wrap" class="compare-before-wrap">
-            <img id="compare-before" class="compare-img" alt="Trước" />
+          <div id="preview-transform-layer" class="preview-transform-layer">
+            <img id="preview-img" alt="Kết quả" draggable="false" />
           </div>
-          <input id="compare-slider" type="range" min="0" max="100" value="50" class="compare-slider" />
+          <button id="btn-stage-prev" class="stage-nav-btn stage-nav-prev hidden" type="button" aria-label="Ảnh trước">‹</button>
+          <button id="btn-stage-next" class="stage-nav-btn stage-nav-next hidden" type="button" aria-label="Ảnh tiếp">›</button>
+
+          <div class="zoom-hud" aria-label="Điều khiển phóng to thu nhỏ">
+            <button id="btn-zoom-out" class="zoom-hud-btn" type="button" title="Thu nhỏ (-)">−</button>
+            <span id="zoom-pct" class="zoom-hud-pct">100%</span>
+            <button id="btn-zoom-in" class="zoom-hud-btn" type="button" title="Phóng to (+)">+</button>
+            <button id="btn-zoom-reset" class="zoom-hud-btn hidden" type="button" title="Đặt lại 100% (0)">↺</button>
+          </div>
+          <div id="preview-gesture-hint" class="gesture-hint">
+            Vuốt trái/phải đổi ảnh • Chụm 2 ngón hoặc chạm đúp để zoom
+          </div>
+        </div>
+
+        <!-- Interactive Before/After Compare Stage (synced with Flutter _BeforeAfterCompareView) -->
+        <div id="preview-compare" class="compare-stage hidden">
+          <img id="compare-before" class="compare-img" alt="Gốc" draggable="false" />
+          <div id="compare-after-wrap" class="compare-after-wrap">
+            <img id="compare-after" class="compare-img" alt="Sau" draggable="false" />
+          </div>
+          <div id="compare-divider" class="compare-divider"></div>
+          <div id="compare-handle" class="compare-handle">⇄</div>
+          <span class="compare-badge compare-badge-after">Sau</span>
+          <span class="compare-badge compare-badge-before">Gốc</span>
+        </div>
+
+        <!-- Bottom Action Bar -->
+        <div class="preview-actions">
+          <button id="btn-preview-download" class="btn-primary" type="button">⬇ Tải về máy</button>
+          <button id="btn-preview-share" class="btn-secondary" type="button">↗ Chia sẻ</button>
+          <button id="btn-preview-delete" class="btn-outline-danger hidden" type="button" title="Xóa ảnh này">🗑 Xóa</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SAVE FACE PRESET NAME (replaces browser prompt) -->
+  <div id="modal-preset-name" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <h3>Lưu khuôn mặt mẫu</h3>
+        <button class="icon-btn modal-close" data-close="modal-preset-name" type="button">✕</button>
+      </div>
+      <form id="form-preset-name" class="modal-body">
+        <div class="field-group">
+          <label class="field-label" for="preset-name-input">Đặt tên mẫu</label>
+          <input id="preset-name-input" type="text" class="input-dark" placeholder="Ví dụ: Khuôn mặt 1" maxlength="50" required />
+        </div>
+        <div class="row-gap" style="justify-content:flex-end">
+          <button class="btn-secondary modal-close" data-close="modal-preset-name" type="button">Hủy</button>
+          <button id="btn-preset-save-confirm" class="btn-primary" style="flex:0 0 auto" type="submit">Lưu mẫu</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: ERROR DETAIL (replaces browser alert on error cards) -->
+  <div id="modal-error-detail" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <h3 id="error-detail-title">Chi tiết lỗi ảnh</h3>
+        <button class="icon-btn modal-close" data-close="modal-error-detail" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="error-detail-text" class="error-detail-box"></div>
+        <div class="row-gap" style="justify-content:flex-end">
+          <button class="btn-secondary modal-close" data-close="modal-error-detail" type="button">Đóng</button>
+          <button id="btn-error-retry" class="btn-orange hidden" type="button">Chạy lại ảnh lỗi</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CONFIRM ACTION (replaces browser confirm) -->
+  <div id="modal-confirm" class="modal hidden">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <h3 id="confirm-title">Xác nhận</h3>
+        <button class="icon-btn modal-close" data-close="modal-confirm" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message" class="confirm-message"></p>
+        <div class="row-gap" style="justify-content:flex-end">
+          <button id="btn-confirm-cancel" class="btn-secondary" type="button">Hủy</button>
+          <button id="btn-confirm-ok" class="btn-danger" type="button">Xác nhận</button>
         </div>
       </div>
     </div>
@@ -283,7 +437,7 @@
     <div class="modal-card">
       <div class="modal-header">
         <h3>Kết nối tab aifaceswap.io (không cần máy chủ)</h3>
-        <button class="icon-btn modal-close" data-close="modal-bridge">✕</button>
+        <button class="icon-btn modal-close" data-close="modal-bridge" type="button">✕</button>
       </div>
       <div class="modal-body">
         <p style="margin:0;font-size:13px;line-height:1.5;color:#d1d5db">
@@ -295,15 +449,18 @@
           <li>Bấm <b>Mở aifaceswap.io</b> → ở tab đó chạm vào thanh địa chỉ, gõ <code>FS</code> rồi bấm vào dấu trang <code>FS</code> → sẽ hiện thông báo <b>Đã kết nối</b>!</li>
         </ol>
         <div class="row-gap wrap">
-          <button id="btn-copy-bookmarklet" class="btn-primary">Sao chép Bookmarklet (Samsung/Mobile)</button>
-          <button id="btn-open-target-tab" class="btn-secondary">Mở aifaceswap.io</button>
-          <button id="btn-download-userscript" class="btn-secondary">Tải Userscript (.user.js)</button>
-          <button id="btn-copy-bridge" class="btn-text">Sao chép Console Script</button>
+          <button id="btn-copy-bookmarklet" class="btn-primary" type="button">Sao chép Bookmarklet (Samsung/Mobile)</button>
+          <button id="btn-open-target-tab" class="btn-secondary" type="button">Mở aifaceswap.io</button>
+          <button id="btn-download-userscript" class="btn-secondary" type="button">Tải Userscript (.user.js)</button>
+          <button id="btn-copy-bridge" class="btn-text" type="button">Sao chép Console Script</button>
         </div>
         <div id="bridge-modal-msg" class="msg-text hidden"></div>
       </div>
     </div>
   </div>
+
+  <!-- TOAST SNACKBAR CONTAINER -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <script src="./app.js"></script>
 </body>

@@ -4,6 +4,9 @@ const isStandaloneMode =
 let appState = null;
 let galleryEntries = [];
 const selectedGallery = new Set();
+let gallerySelectionMode = false;
+let selectedFolderFilter = null; // null = Tất cả, '' = Thư mục gốc, 'name' = subfolder
+let wasRunningPrev = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -87,6 +90,7 @@ const localState = {
     maxBatchLimit: 100,
     concurrency: 3,
     autoRetry: true,
+    keepScreenOn: true,
     notifyOnDone: true,
     folderMode: 'defaultRoot',
     customFolderName: '',
@@ -899,26 +903,126 @@ async function api(url, opts = {}) {
 }
 
 // ===========================================================================
+// TOAST, CUSTOM MODALS, WAKE LOCK & COMPLETION NOTIFICATION
+// ===========================================================================
+function showToast(message, type = 'info', durationMs = 2800) {
+  const container = $('toast-container');
+  if (!container) return;
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  el.textContent = message;
+  container.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.2s';
+    setTimeout(() => el.remove(), 220);
+  }, durationMs);
+}
+
+let confirmCallback = null;
+function showConfirmDialog({ title = 'Xác nhận', message = '', okText = 'Xác nhận', onConfirm }) {
+  $('confirm-title').textContent = title;
+  $('confirm-message').textContent = message;
+  $('btn-confirm-ok').textContent = okText;
+  confirmCallback = onConfirm;
+  $('modal-confirm').classList.remove('hidden');
+}
+
+function showErrorDetailModal(title, message, canRetry = false) {
+  $('error-detail-title').textContent = title || 'Chi tiết lỗi ảnh';
+  $('error-detail-text').textContent = message || 'Không rõ lỗi';
+  $('btn-error-retry').classList.toggle('hidden', !canRetry);
+  $('modal-error-detail').classList.remove('hidden');
+}
+
+let wakeLockSentinel = null;
+async function syncWakeLock(shouldLock) {
+  if (!('wakeLock' in navigator)) return;
+  try {
+    if (shouldLock && !wakeLockSentinel && document.visibilityState === 'visible') {
+      wakeLockSentinel = await navigator.wakeLock.request('screen');
+      wakeLockSentinel.addEventListener('release', () => {
+        wakeLockSentinel = null;
+      });
+    } else if (!shouldLock && wakeLockSentinel) {
+      await wakeLockSentinel.release();
+      wakeLockSentinel = null;
+    }
+  } catch (_) {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && appState?.isRunning && appState?.prefs?.keepScreenOn) {
+    syncWakeLock(true);
+  }
+});
+
+function playDoneNotification(doneCount, totalCount) {
+  // Subtle pleasant chime via Web Audio API
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      [523.25, 659.25, 783.99].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, now + idx * 0.1);
+        gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.1 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.1 + 0.25);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + idx * 0.1);
+        osc.stop(now + idx * 0.1 + 0.28);
+      });
+    }
+  } catch (_) {}
+
+  showToast(`Đã hoàn tất ghép ${doneCount}/${totalCount} ảnh!`, 'success', 4000);
+
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try {
+      new Notification('FaceSwap Auto', {
+        body: `Đã hoàn tất ${doneCount}/${totalCount} ảnh kết quả!`,
+      });
+    } catch (_) {}
+  }
+}
+
+// ===========================================================================
 // SHARED RENDERING (Identical UI for both Standalone & Local Server)
 // ===========================================================================
 function renderState(st) {
+  const prevRunning = wasRunningPrev;
+  wasRunningPrev = Boolean(st.isRunning);
   appState = st;
   const prefs = st.prefs || {};
   const hasLimit = prefs.maxBatchLimit > 0;
+
+  // Wake lock & completion notification
+  syncWakeLock(Boolean(st.isRunning && prefs.keepScreenOn !== false));
+  if (prevRunning && !st.isRunning && prefs.notifyOnDone !== false && st.completedCount > 0) {
+    playDoneNotification(st.completedCount, st.targets.length);
+  }
 
   const acc = st.account || {};
   const totalCredits = (acc.points || 0) + (acc.freePoints || 0);
   $('account-chip-label').textContent = acc.loggedIn
     ? `${acc.name || acc.email || 'Tài khoản'} (${totalCredits} cr)`
     : 'Đăng nhập';
+  $('btn-account').classList.toggle('logged-in', Boolean(acc.loggedIn));
 
   if (st.sourceFace && st.sourceFace.url) {
     $('face-preview').src = st.sourceFace.url;
     $('face-preview').classList.remove('hidden');
+    $('btn-face-zoom').classList.remove('hidden');
     $('face-placeholder').classList.add('hidden');
     $('btn-save-preset').disabled = st.isRunning;
   } else {
     $('face-preview').classList.add('hidden');
+    $('btn-face-zoom').classList.add('hidden');
     $('face-placeholder').classList.remove('hidden');
     $('btn-save-preset').disabled = true;
   }
@@ -950,12 +1054,6 @@ function renderState(st) {
   }
 
   $('status-log').textContent = st.statusLog || 'Sẵn sàng';
-  if (st.isRunning && st.eta) {
-    $('status-eta').textContent = st.eta;
-    $('status-eta').classList.remove('hidden');
-  } else {
-    $('status-eta').classList.add('hidden');
-  }
   const pct =
     st.runTotalCount > 0
       ? Math.min(100, Math.round((st.runProcessedCount / st.runTotalCount) * 100))
@@ -964,10 +1062,37 @@ function renderState(st) {
       : 0;
   $('progress-fill').style.width = `${pct}%`;
 
+  const showProgressMeta = st.runTotalCount > 0 && (st.isRunning || st.runProcessedCount > 0);
+  $('progress-meta').classList.toggle('hidden', !showProgressMeta);
+  if (showProgressMeta) {
+    $('progress-label').textContent = `Tiến độ: ${st.runProcessedCount}/${st.runTotalCount} (${pct}%)`;
+  }
+  if (st.isRunning && st.eta) {
+    $('status-eta').textContent = st.eta;
+    $('status-eta').classList.remove('hidden');
+  } else {
+    $('status-eta').classList.add('hidden');
+  }
+
+  const remaining = st.targets.filter((t) => t.status !== 'done').length;
   const canStart = Boolean(st.sourceFace && st.targets.length > 0 && !st.isRunning);
   $('btn-start').disabled = !canStart;
+  $('btn-start').textContent =
+    st.targets.length === 0
+      ? 'Bắt đầu ghép ảnh'
+      : st.completedCount > 0 && remaining > 0
+      ? `Chạy tiếp ${remaining} ảnh còn lại`
+      : `Chạy tự động ${st.targets.length} ảnh`;
   $('btn-start').classList.toggle('hidden', st.isRunning);
+  $('btn-stop').textContent = `Dừng lại (${st.completedCount}/${st.targets.length})`;
   $('btn-stop').classList.toggle('hidden', !st.isRunning);
+
+  $('btn-need-login').classList.toggle(
+    'hidden',
+    !(st.hitNeedLogin && !acc.loggedIn && !st.isRunning)
+  );
+
+  $('btn-retry-errors').textContent = `Chạy lại ${st.errorCount} ảnh lỗi`;
   $('btn-retry-errors').classList.toggle('hidden', st.isRunning || st.errorCount === 0);
   $('batch-done-count').textContent = st.completedCount || 0;
   $('btn-download-batch').classList.toggle('hidden', st.isRunning || !st.completedCount);
@@ -989,6 +1114,25 @@ function renderState(st) {
     $('targets-grid').classList.remove('hidden');
     const grid = $('targets-grid');
     grid.innerHTML = '';
+
+    // Build ordered list of completed items for swipeable Lightbox navigation
+    const doneItems = [];
+    const donePosByOrigIdx = new Map();
+    st.targets.forEach((item, idx) => {
+      if (item.status === 'done' && item.savedUrl) {
+        donePosByOrigIdx.set(idx, doneItems.length);
+        doneItems.push({
+          url: item.savedUrl,
+          beforeUrl: item.originalUrl,
+          title: `Ảnh kết quả #${idx + 1}`,
+          subtitle: '',
+          relPath: item.savedRelPath || null,
+          idx: idx + 1,
+          canDelete: false,
+        });
+      }
+    });
+
     st.targets.forEach((t, idx) => {
       const card = document.createElement('div');
       card.className = 'thumb-card';
@@ -1015,19 +1159,45 @@ function renderState(st) {
         };
         card.appendChild(dl);
 
-        card.onclick = () =>
-          openPreview(t.savedUrl, t.originalUrl, `Ảnh kết quả #${idx + 1}`, {
-            relPath: t.savedRelPath,
-            idx: idx + 1,
-          });
+        card.onclick = () => {
+          const startPos = donePosByOrigIdx.get(idx) ?? 0;
+          openLightbox(doneItems, startPos);
+        };
       } else {
         const ov = document.createElement('div');
         ov.className = `thumb-overlay ${t.status === 'error' ? 'badge-error' : ''}`;
-        ov.textContent =
-          t.status === 'processing' ? 'Đang ghép...' : t.status === 'error' ? 'Lỗi' : 'Chờ';
+        if (t.status === 'processing') {
+          ov.innerHTML = '<div class="mini-spinner"></div><span>Đang ghép</span>';
+        } else if (t.status === 'error') {
+          ov.innerHTML = '<span style="font-size:18px">⚠</span><span>Lỗi</span>';
+        } else {
+          ov.innerHTML = '<span style="font-size:15px;opacity:.75">🕒</span><span>Chờ</span>';
+        }
         card.appendChild(ov);
-        if (t.status === 'error' && t.errorMessage) {
-          card.onclick = () => alert(`Chi tiết lỗi ảnh #${idx + 1}:\n${t.errorMessage}`);
+
+        if (t.status === 'error') {
+          card.onclick = () =>
+            showErrorDetailModal(
+              `Chi tiết lỗi ảnh #${idx + 1}`,
+              t.errorMessage || 'Lỗi không xác định khi xử lý ảnh.',
+              Boolean(!st.isRunning && st.sourceFace)
+            );
+        } else if (t.originalUrl) {
+          card.onclick = () =>
+            openLightbox(
+              [
+                {
+                  url: t.originalUrl,
+                  beforeUrl: null,
+                  title: `Ảnh mục tiêu #${idx + 1}`,
+                  subtitle: t.status === 'processing' ? 'Đang xử lý...' : 'Chờ xử lý',
+                  relPath: null,
+                  idx: idx + 1,
+                  canDelete: false,
+                },
+              ],
+              0
+            );
         }
       }
 
@@ -1062,6 +1232,8 @@ function renderSettingsModal(st) {
     btn.classList.toggle('active', btn.dataset.folder === prefs.folderMode);
   });
   $('pref-auto-retry').checked = Boolean(prefs.autoRetry);
+  $('pref-keep-screen-on').checked = prefs.keepScreenOn !== false;
+  $('pref-notify-done').checked = prefs.notifyOnDone !== false;
   const customInput = $('pref-custom-folder');
   customInput.classList.toggle('hidden', prefs.folderMode !== 'custom');
   if (document.activeElement !== customInput) {
@@ -1215,10 +1387,21 @@ async function uploadFaceFile(file) {
   await api('/api/source-face', { method: 'POST', body: fd });
 }
 
-async function saveCurrentPreset() {
-  const name = prompt('Đặt tên khuôn mặt mẫu:', `Mẫu #${(appState?.facePresets?.length || 0) + 1}`);
-  if (name === null) return;
-  const cleanName = name.trim() || `Mẫu #${(appState?.facePresets?.length || 0) + 1}`;
+function openPresetNameModal() {
+  if (!appState?.sourceFace || appState.isRunning) return;
+  const defaultName = `Mẫu #${(appState?.facePresets?.length || 0) + 1}`;
+  const input = $('preset-name-input');
+  input.value = defaultName;
+  $('modal-preset-name').classList.remove('hidden');
+  setTimeout(() => {
+    input.focus();
+    input.select();
+  }, 40);
+}
+
+async function saveCurrentPresetWithName(rawName) {
+  const cleanName =
+    String(rawName || '').trim() || `Mẫu #${(appState?.facePresets?.length || 0) + 1}`;
   if (isStandaloneMode) {
     if (!localState.sourceFace) return;
     const id = `preset_${Date.now()}`;
@@ -1230,6 +1413,7 @@ async function saveCurrentPreset() {
     localState.prefs.lastPresetId = id;
     localStorage.setItem(PREFS_LS_KEY, JSON.stringify(localState.prefs));
     emitLocalState();
+    showToast(`Đã lưu khuôn mặt mẫu "${cleanName}"`, 'success');
     return;
   }
   await api('/api/presets', {
@@ -1237,6 +1421,7 @@ async function saveCurrentPreset() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: cleanName }),
   });
+  showToast(`Đã lưu khuôn mặt mẫu "${cleanName}"`, 'success');
 }
 
 async function selectPreset(id) {
@@ -1496,6 +1681,7 @@ async function downloadSingleResult({ url, relPath, idx = 1 }) {
     document.body.appendChild(a);
     a.click();
     a.remove();
+    showToast('Đang tải ảnh về máy...', 'success', 2000);
     return;
   }
   if (!url) return;
@@ -1508,8 +1694,9 @@ async function downloadSingleResult({ url, relPath, idx = 1 }) {
       ? 'webp'
       : guessExtFromName(relPath || url);
     triggerBlobDownload(blob, makeUniqueDownloadName(idx, ext));
+    showToast('Đã tải ảnh về máy!', 'success', 2000);
   } catch (e) {
-    alert(`Không thể tải ảnh: ${e.message}`);
+    showToast(`Không thể tải ảnh: ${e.message}`, 'error');
   }
 }
 
@@ -1537,7 +1724,7 @@ async function downloadZipResults({ scope, relPaths = [], folder = '', btn = nul
         list = rows.filter((r) => !folder || (r.folder || '') === folder);
       }
       if (list.length === 0) {
-        alert('Không có ảnh kết quả nào để tải.');
+        showToast('Không có ảnh kết quả nào để tải.', 'error');
         return;
       }
       const zipEntries = [];
@@ -1555,6 +1742,7 @@ async function downloadZipResults({ scope, relPaths = [], folder = '', btn = nul
         zipBlob,
         makeUniqueDownloadName(zipEntries.length, 'zip', 'faceswap_all')
       );
+      showToast(`Đã tải file ZIP gồm ${zipEntries.length} ảnh!`, 'success');
       return;
     }
 
@@ -1574,8 +1762,9 @@ async function downloadZipResults({ scope, relPaths = [], folder = '', btn = nul
       (match && match[1]) ||
       makeUniqueDownloadName(relPaths.length || 1, 'zip', 'faceswap_all');
     triggerBlobDownload(blob, filename);
+    showToast('Đã tải file ZIP tất cả ảnh!', 'success');
   } catch (e) {
-    alert(`Lỗi tải tất cả ảnh: ${e.message}`);
+    showToast(`Lỗi tải tất cả ảnh: ${e.message}`, 'error');
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -1584,9 +1773,86 @@ async function downloadZipResults({ scope, relPaths = [], folder = '', btn = nul
   }
 }
 
+async function shareImageItems(items, btn = null) {
+  if (!items || items.length === 0) return;
+  const prevText = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Đang chuẩn bị...';
+  }
+  try {
+    const slice = items.slice(0, 10);
+    const files = [];
+    for (let i = 0; i < slice.length; i++) {
+      const item = slice[i];
+      const resp = await fetch(item.url);
+      if (!resp.ok) continue;
+      const blob = await resp.blob();
+      const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
+      const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+      const fname = makeUniqueDownloadName(item.idx || i + 1, ext);
+      files.push(new File([blob], fname, { type: mime }));
+    }
+    if (files.length === 0) {
+      showToast('Không thể đọc dữ liệu ảnh để chia sẻ.', 'error');
+      return;
+    }
+    if (navigator.share && (!navigator.canShare || navigator.canShare({ files }))) {
+      await navigator.share({
+        files,
+        title: 'FaceSwap Auto',
+      });
+      return;
+    }
+    // Fallback on browsers without Web Share file support
+    if (files.length === 1) {
+      triggerBlobDownload(files[0], files[0].name);
+      showToast('Trình duyệt chưa hỗ trợ chia sẻ trực tiếp — đã tải ảnh về máy!', 'info', 3500);
+    } else {
+      const zipEntries = [];
+      for (const f of files) {
+        zipEntries.push({ name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) });
+      }
+      triggerBlobDownload(
+        buildClientZipBlob(zipEntries),
+        makeUniqueDownloadName(zipEntries.length, 'zip', 'faceswap_share')
+      );
+      showToast('Trình duyệt chưa hỗ trợ chia sẻ nhiều ảnh — đã tải file ZIP!', 'info', 3500);
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    showToast(`Không thể chia sẻ: ${e.message}`, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevText;
+    }
+  }
+}
+
+async function deleteGalleryRelPaths(relPaths) {
+  if (!relPaths || relPaths.length === 0) return;
+  if (isStandaloneMode) {
+    for (const rel of relPaths) await idbDelete('gallery', rel);
+  } else {
+    await api('/api/gallery/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ relPaths }),
+    });
+  }
+  relPaths.forEach((r) => selectedGallery.delete(r));
+  await loadGallery();
+}
+
 // ===========================================================================
-// GALLERY
+// GALLERY (FOLDER CHIPS + LONG-PRESS SELECTION MODE + SWIPEABLE LIGHTBOX)
 // ===========================================================================
+function getVisibleGalleryEntries() {
+  if (selectedFolderFilter === null) return galleryEntries;
+  return galleryEntries.filter((e) => (e.folder || '') === selectedFolderFilter);
+}
+
 async function loadGallery() {
   if (isStandaloneMode) {
     galleryEntries.forEach((e) => {
@@ -1606,34 +1872,99 @@ async function loadGallery() {
   }
 
   $('gallery-count').textContent = galleryEntries.length;
-  const folders = [...new Set(galleryEntries.map((e) => e.folder).filter(Boolean))];
-  const sel = $('gallery-folder-filter');
-  const prev = sel.value;
-  sel.innerHTML = '<option value="">Tất cả thư mục</option>';
-  folders.forEach((f) => {
-    const opt = document.createElement('option');
-    opt.value = f;
-    opt.textContent = f;
-    sel.appendChild(opt);
-  });
-  if (folders.includes(prev)) sel.value = prev;
+  if ($('mobile-gallery-count')) {
+    $('mobile-gallery-count').textContent = galleryEntries.length;
+  }
+
+  // Clean up stale selections
+  const validSet = new Set(galleryEntries.map((e) => e.relPath));
+  for (const rel of [...selectedGallery]) {
+    if (!validSet.has(rel)) selectedGallery.delete(rel);
+  }
+  if (galleryEntries.length === 0) {
+    gallerySelectionMode = false;
+    selectedGallery.clear();
+  }
+
+  renderGalleryFolderChips();
   renderGalleryGrid();
 }
 
-function updateGallerySelectionButtons(visibleCount) {
-  $('selected-count').textContent = selectedGallery.size;
-  $('selected-download-count').textContent = selectedGallery.size;
+function renderGalleryFolderChips() {
+  const wrap = $('gallery-folder-chips');
+  if (!wrap) return;
+  const folderSet = new Set(galleryEntries.map((e) => e.folder || ''));
+  const sortedFolders = [...folderSet].sort((a, b) => {
+    if (a === '' && b !== '') return -1;
+    if (a !== '' && b === '') return 1;
+    return b.localeCompare(a);
+  });
+
+  if (selectedFolderFilter !== null && !folderSet.has(selectedFolderFilter)) {
+    selectedFolderFilter = null;
+  }
+
+  if (sortedFolders.length <= 1) {
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
+    return;
+  }
+
+  wrap.classList.remove('hidden');
+  wrap.innerHTML = '';
+
+  const makeChip = (label, value) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `folder-chip ${selectedFolderFilter === value ? 'active' : ''}`;
+    btn.textContent = label;
+    btn.onclick = () => {
+      selectedFolderFilter = value;
+      renderGalleryFolderChips();
+      renderGalleryGrid();
+    };
+    return btn;
+  };
+
+  wrap.appendChild(makeChip('Tất cả', null));
+  sortedFolders.forEach((folder) => {
+    wrap.appendChild(makeChip(folder === '' ? 'Thư mục gốc' : folder, folder));
+  });
+}
+
+function updateGallerySelectionUI(visible) {
+  const visibleCount = visible.length;
+  const selCount = selectedGallery.size;
   $('gallery-visible-count').textContent = visibleCount;
-  $('btn-gallery-delete-selected').classList.toggle('hidden', selectedGallery.size === 0);
-  $('btn-gallery-download-selected').classList.toggle('hidden', selectedGallery.size === 0);
+  $('selected-header-count').textContent = selCount;
+  $('selected-download-count').textContent = selCount;
+  $('selected-count').textContent = selCount;
+
+  $('gallery-header-normal').classList.toggle('hidden', gallerySelectionMode);
+  $('gallery-header-select').classList.toggle('hidden', !gallerySelectionMode);
+  $('gallery-selection-bar').classList.toggle('hidden', !gallerySelectionMode);
+
   $('btn-gallery-download-all').classList.toggle('hidden', visibleCount === 0);
+  $('btn-gallery-select-mode').classList.toggle('hidden', galleryEntries.length === 0);
+
+  const allVisibleSelected =
+    visibleCount > 0 && visible.every((e) => selectedGallery.has(e.relPath));
+  $('btn-gallery-select-all').textContent = allVisibleSelected ? 'Bỏ chọn hết' : 'Chọn tất cả';
+
+  $('btn-gallery-download-selected').disabled = selCount === 0;
+  $('btn-gallery-share-selected').disabled = selCount === 0;
+  $('btn-gallery-delete-selected').disabled = selCount === 0;
+}
+
+function exitGallerySelectionMode() {
+  gallerySelectionMode = false;
+  selectedGallery.clear();
+  renderGalleryGrid();
 }
 
 function renderGalleryGrid() {
-  const filter = $('gallery-folder-filter').value;
-  const visible = filter ? galleryEntries.filter((e) => e.folder === filter) : galleryEntries;
-
-  updateGallerySelectionButtons(visible.length);
+  const visible = getVisibleGalleryEntries();
+  updateGallerySelectionUI(visible);
 
   if (visible.length === 0) {
     $('gallery-empty').classList.remove('hidden');
@@ -1643,77 +1974,561 @@ function renderGalleryGrid() {
   $('gallery-empty').classList.add('hidden');
   $('gallery-grid').classList.remove('hidden');
 
+  const lbList = visible.map((entry, idx) => ({
+    url: entry.url,
+    beforeUrl: null,
+    title: entry.name || `Bộ sưu tập #${idx + 1}`,
+    subtitle: entry.folder ? `Thư mục: ${entry.folder}` : '',
+    relPath: entry.relPath,
+    idx: idx + 1,
+    canDelete: true,
+  }));
+
   const grid = $('gallery-grid');
   grid.innerHTML = '';
   visible.forEach((entry, idx) => {
+    const isSelected = selectedGallery.has(entry.relPath);
     const card = document.createElement('div');
-    card.className = 'thumb-card';
+    card.className = `thumb-card ${isSelected ? 'selected' : ''}`;
     card.innerHTML = `<img src="${entry.url}" loading="lazy" alt="${escapeHtml(entry.name)}" />`;
-    card.onclick = () =>
-      openPreview(entry.url, null, entry.name, {
-        relPath: entry.relPath,
-        idx: idx + 1,
-      });
 
-    const chk = document.createElement('input');
-    chk.type = 'checkbox';
-    chk.className = 'gallery-check';
-    chk.checked = selectedGallery.has(entry.relPath);
-    chk.onclick = (e) => {
-      e.stopPropagation();
-      if (chk.checked) selectedGallery.add(entry.relPath);
-      else selectedGallery.delete(entry.relPath);
-      updateGallerySelectionButtons(visible.length);
-    };
-    card.appendChild(chk);
+    // Long-press to enter selection mode (synced with Flutter onLongPress)
+    let pressTimer = null;
+    let pressStartX = 0;
+    let pressStartY = 0;
+    let longPressed = false;
 
-    const dl = document.createElement('button');
-    dl.className = 'badge-download';
-    dl.textContent = '⬇';
-    dl.title = 'Tải ảnh này (tên file không trùng)';
-    dl.onclick = (e) => {
-      e.stopPropagation();
-      downloadSingleResult({
-        url: entry.url,
-        relPath: entry.relPath,
-        idx: idx + 1,
-      });
+    const cancelPress = () => {
+      if (pressTimer) {
+        clearTimeout(pressTimer);
+        pressTimer = null;
+      }
     };
-    card.appendChild(dl);
+
+    card.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      longPressed = false;
+      pressStartX = e.clientX;
+      pressStartY = e.clientY;
+      pressTimer = setTimeout(() => {
+        longPressed = true;
+        if (navigator.vibrate) navigator.vibrate(15);
+        gallerySelectionMode = true;
+        selectedGallery.add(entry.relPath);
+        renderGalleryGrid();
+      }, 450);
+    });
+    card.addEventListener('pointermove', (e) => {
+      if (!pressTimer) return;
+      if (Math.hypot(e.clientX - pressStartX, e.clientY - pressStartY) > 10) {
+        cancelPress();
+      }
+    });
+    card.addEventListener('pointerup', cancelPress);
+    card.addEventListener('pointercancel', cancelPress);
+    card.addEventListener('pointerleave', cancelPress);
+
+    card.onclick = () => {
+      if (longPressed) {
+        longPressed = false;
+        return;
+      }
+      if (gallerySelectionMode) {
+        if (selectedGallery.has(entry.relPath)) selectedGallery.delete(entry.relPath);
+        else selectedGallery.add(entry.relPath);
+        renderGalleryGrid();
+      } else {
+        openLightbox(lbList, idx);
+      }
+    };
+
+    if (gallerySelectionMode) {
+      const circle = document.createElement('div');
+      circle.className = 'select-circle';
+      circle.textContent = isSelected ? '✓' : '';
+      card.appendChild(circle);
+    } else {
+      const dl = document.createElement('button');
+      dl.type = 'button';
+      dl.className = 'badge-download';
+      dl.textContent = '⬇';
+      dl.title = 'Tải ảnh này (tên file không trùng)';
+      dl.onclick = (e) => {
+        e.stopPropagation();
+        downloadSingleResult({
+          url: entry.url,
+          relPath: entry.relPath,
+          idx: idx + 1,
+        });
+      };
+      card.appendChild(dl);
+    }
 
     grid.appendChild(card);
   });
 }
 
 // ===========================================================================
-// PREVIEW & BEFORE/AFTER MODAL
+// LIGHTBOX: SWIPE LEFT/RIGHT + PINCH/DOUBLE-TAP/WHEEL ZOOM + COMPARE + SHARE
 // ===========================================================================
-let currentPreviewMeta = null;
+const lb = {
+  open: false,
+  items: [],
+  pos: 0,
+  compareMode: false,
+  compareFrac: 0.5,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  swipeDx: 0,
+  pointers: new Map(),
+  dragMode: null, // 'pan' | 'swipe' | 'pinch' | null
+  dragStartX: 0,
+  dragStartY: 0,
+  dragStartTx: 0,
+  dragStartTy: 0,
+  dragStartTime: 0,
+  pinchStartDist: 0,
+  pinchStartScale: 1,
+  pinchStartTx: 0,
+  pinchStartTy: 0,
+  pinchStartMidX: 0,
+  pinchStartMidY: 0,
+  lastTapTime: 0,
+  lastTapX: 0,
+  lastTapY: 0,
+  hintTimer: null,
+};
 
-function openPreview(afterUrl, beforeUrl, title, meta = null) {
-  currentPreviewMeta = { url: afterUrl, relPath: meta?.relPath || null, idx: meta?.idx || 1 };
-  $('preview-title').textContent = title || 'Xem ảnh';
-  $('preview-img').src = afterUrl;
-  $('btn-preview-download').href = '#';
-  $('btn-preview-download').onclick = (e) => {
-    e.preventDefault();
-    if (currentPreviewMeta) downloadSingleResult(currentPreviewMeta);
+function clampVal(v, min, max) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function getStageCenter() {
+  const rect = $('preview-single').getBoundingClientRect();
+  return {
+    rect,
+    cx: rect.left + rect.width / 2,
+    cy: rect.top + rect.height / 2,
+  };
+}
+
+function clampPan(tx, ty, scale) {
+  if (scale <= 1.005) return { tx: 0, ty: 0 };
+  const stage = $('preview-single');
+  const img = $('preview-img');
+  const stageW = stage.clientWidth || 1;
+  const stageH = stage.clientHeight || 1;
+  const imgRect = img.getBoundingClientRect();
+  const baseW = imgRect.width > 0 ? imgRect.width / lb.scale : stageW;
+  const baseH = imgRect.height > 0 ? imgRect.height / lb.scale : stageH;
+  const maxTx = Math.max(0, (baseW * scale - stageW) / 2);
+  const maxTy = Math.max(0, (baseH * scale - stageH) / 2);
+  return {
+    tx: clampVal(tx, -maxTx, maxTx),
+    ty: clampVal(ty, -maxTy, maxTy),
+  };
+}
+
+function applyLightboxTransform(animate = false) {
+  const layer = $('preview-transform-layer');
+  layer.classList.toggle('animating', animate);
+  layer.style.transform = `translate3d(${lb.tx + lb.swipeDx}px, ${lb.ty}px, 0) scale(${lb.scale})`;
+  const pct = Math.round(lb.scale * 100);
+  $('zoom-pct').textContent = `${pct}%`;
+  $('btn-zoom-reset').classList.toggle('hidden', lb.scale <= 1.02);
+  $('preview-single').style.cursor = lb.scale > 1.02 ? 'grab' : 'default';
+}
+
+function resetLightboxZoom(animate = false) {
+  lb.scale = 1;
+  lb.tx = 0;
+  lb.ty = 0;
+  lb.swipeDx = 0;
+  applyLightboxTransform(animate);
+}
+
+function zoomLightboxTo(newScale, clientX = null, clientY = null, animate = true) {
+  const targetScale = clampVal(newScale, 1, 4);
+  if (targetScale <= 1.01) {
+    resetLightboxZoom(animate);
+    return;
+  }
+  const { cx, cy } = getStageCenter();
+  const ox = clientX !== null ? clientX - cx : 0;
+  const oy = clientY !== null ? clientY - cy : 0;
+  const ratio = targetScale / lb.scale;
+  const rawTx = ox - (ox - lb.tx) * ratio;
+  const rawTy = oy - (oy - lb.ty) * ratio;
+  const clamped = clampPan(rawTx, rawTy, targetScale);
+  lb.scale = targetScale;
+  lb.tx = clamped.tx;
+  lb.ty = clamped.ty;
+  lb.swipeDx = 0;
+  applyLightboxTransform(animate);
+}
+
+function updateCompareSplit(frac) {
+  lb.compareFrac = clampVal(frac, 0.02, 0.98);
+  const pct = lb.compareFrac * 100;
+  $('compare-after-wrap').style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+  $('compare-divider').style.left = `${pct}%`;
+  $('compare-handle').style.left = `${pct}%`;
+}
+
+function setLightboxMode(compare) {
+  const item = lb.items[lb.pos];
+  const hasCompare = Boolean(item && item.beforeUrl);
+  lb.compareMode = Boolean(compare && hasCompare);
+  $('btn-mode-zoom').classList.toggle('active', !lb.compareMode);
+  $('btn-mode-compare').classList.toggle('active', lb.compareMode);
+  $('preview-single').classList.toggle('hidden', lb.compareMode);
+  $('preview-compare').classList.toggle('hidden', !lb.compareMode);
+  resetLightboxZoom(false);
+  if (lb.compareMode) {
+    $('compare-before').src = item.beforeUrl;
+    $('compare-after').src = item.url;
+    updateCompareSplit(lb.compareFrac);
+  }
+}
+
+function preloadLightboxNeighbors() {
+  for (const offset of [-1, 1]) {
+    const idx = lb.pos + offset;
+    if (idx >= 0 && idx < lb.items.length) {
+      const preloadImg = new Image();
+      preloadImg.src = lb.items[idx].url;
+    }
+  }
+}
+
+function renderLightboxCurrent() {
+  const item = lb.items[lb.pos];
+  if (!item) return;
+
+  const hasMultiple = lb.items.length > 1;
+  $('preview-title').textContent = item.title || 'Xem ảnh';
+  $('preview-counter').textContent = `${lb.pos + 1}/${lb.items.length}`;
+  $('preview-counter').classList.toggle('hidden', !hasMultiple);
+
+  if (item.subtitle) {
+    $('preview-subtitle').textContent = item.subtitle;
+    $('preview-subtitle').classList.remove('hidden');
+  } else {
+    $('preview-subtitle').classList.add('hidden');
+  }
+
+  $('btn-preview-prev').classList.toggle('hidden', !hasMultiple);
+  $('btn-preview-next').classList.toggle('hidden', !hasMultiple);
+  $('btn-stage-prev').classList.toggle('hidden', !hasMultiple);
+  $('btn-stage-next').classList.toggle('hidden', !hasMultiple);
+  $('btn-preview-prev').disabled = lb.pos <= 0;
+  $('btn-stage-prev').disabled = lb.pos <= 0;
+  $('btn-preview-next').disabled = lb.pos >= lb.items.length - 1;
+  $('btn-stage-next').disabled = lb.pos >= lb.items.length - 1;
+
+  const hasCompare = Boolean(item.beforeUrl);
+  $('preview-mode-bar').classList.toggle('hidden', !hasCompare);
+  if (!hasCompare) lb.compareMode = false;
+
+  $('preview-img').src = item.url;
+  setLightboxMode(lb.compareMode);
+
+  $('btn-preview-delete').classList.toggle('hidden', !item.canDelete);
+  $('preview-gesture-hint').textContent = hasMultiple
+    ? 'Vuốt trái/phải đổi ảnh • Chụm 2 ngón hoặc chạm đúp để zoom'
+    : 'Chụm 2 ngón, cuộn chuột hoặc chạm đúp để zoom';
+
+  preloadLightboxNeighbors();
+}
+
+function goToLightboxPos(nextPos) {
+  if (!lb.open || nextPos < 0 || nextPos >= lb.items.length || nextPos === lb.pos) return;
+  lb.pos = nextPos;
+  lb.swipeDx = 0;
+  resetLightboxZoom(false);
+  renderLightboxCurrent();
+}
+
+function openLightbox(items, startPos = 0) {
+  if (!items || items.length === 0) return;
+  lb.items = items.slice();
+  lb.pos = clampVal(startPos, 0, lb.items.length - 1);
+  lb.compareMode = false;
+  lb.compareFrac = 0.5;
+  lb.open = true;
+  lb.pointers.clear();
+  lb.dragMode = null;
+
+  renderLightboxCurrent();
+  $('modal-preview').classList.remove('hidden');
+  document.body.style.overflow = 'hidden';
+
+  // Auto-fade gesture hint after 3.2s
+  const hint = $('preview-gesture-hint');
+  hint.classList.remove('faded');
+  clearTimeout(lb.hintTimer);
+  lb.hintTimer = setTimeout(() => hint.classList.add('faded'), 3200);
+}
+
+function closeLightbox() {
+  lb.open = false;
+  lb.pointers.clear();
+  lb.dragMode = null;
+  $('modal-preview').classList.add('hidden');
+  document.body.style.overflow = '';
+}
+
+// Gesture Wiring for Zoom / Pan / Pinch / Double-Tap / Swipe
+(function wireLightboxGestures() {
+  const stage = $('preview-single');
+
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    stage.setPointerCapture(e.pointerId);
+    lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (lb.pointers.size === 2) {
+      const pts = [...lb.pointers.values()];
+      lb.dragMode = 'pinch';
+      lb.swipeDx = 0;
+      lb.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      lb.pinchStartScale = lb.scale;
+      lb.pinchStartTx = lb.tx;
+      lb.pinchStartTy = lb.ty;
+      lb.pinchStartMidX = (pts[0].x + pts[1].x) / 2;
+      lb.pinchStartMidY = (pts[0].y + pts[1].y) / 2;
+    } else if (lb.pointers.size === 1) {
+      lb.dragMode = null;
+      lb.dragStartX = e.clientX;
+      lb.dragStartY = e.clientY;
+      lb.dragStartTx = lb.tx;
+      lb.dragStartTy = lb.ty;
+      lb.dragStartTime = Date.now();
+    }
+  });
+
+  stage.addEventListener('pointermove', (e) => {
+    if (!lb.pointers.has(e.pointerId)) return;
+    lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (lb.pointers.size === 2 && lb.dragMode === 'pinch') {
+      const pts = [...lb.pointers.values()];
+      const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+      const curMidX = (pts[0].x + pts[1].x) / 2;
+      const curMidY = (pts[0].y + pts[1].y) / 2;
+      const { cx, cy } = getStageCenter();
+
+      const nextScale = clampVal(
+        lb.pinchStartScale * (curDist / lb.pinchStartDist),
+        1,
+        4
+      );
+      const startOx = lb.pinchStartMidX - cx;
+      const startOy = lb.pinchStartMidY - cy;
+      const curOx = curMidX - cx;
+      const curOy = curMidY - cy;
+      const ratio = nextScale / lb.pinchStartScale;
+      const rawTx = curOx - (startOx - lb.pinchStartTx) * ratio;
+      const rawTy = curOy - (startOy - lb.pinchStartTy) * ratio;
+      const clamped = clampPan(rawTx, rawTy, nextScale);
+      lb.scale = nextScale;
+      lb.tx = clamped.tx;
+      lb.ty = clamped.ty;
+      lb.swipeDx = 0;
+      applyLightboxTransform(false);
+      return;
+    }
+
+    if (lb.pointers.size === 1) {
+      const dx = e.clientX - lb.dragStartX;
+      const dy = e.clientY - lb.dragStartY;
+
+      if (lb.scale > 1.02) {
+        if (!lb.dragMode && Math.hypot(dx, dy) > 4) lb.dragMode = 'pan';
+        if (lb.dragMode === 'pan') {
+          const clamped = clampPan(lb.dragStartTx + dx, lb.dragStartTy + dy, lb.scale);
+          lb.tx = clamped.tx;
+          lb.ty = clamped.ty;
+          applyLightboxTransform(false);
+        }
+      } else if (lb.items.length > 1) {
+        if (!lb.dragMode && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.05) {
+          lb.dragMode = 'swipe';
+        }
+        if (lb.dragMode === 'swipe') {
+          const atLeftEdge = lb.pos === 0 && dx > 0;
+          const atRightEdge = lb.pos === lb.items.length - 1 && dx < 0;
+          lb.swipeDx = atLeftEdge || atRightEdge ? dx * 0.28 : dx;
+          applyLightboxTransform(false);
+        }
+      }
+    }
+  });
+
+  const handlePointerEnd = (e) => {
+    if (!lb.pointers.has(e.pointerId)) return;
+    lb.pointers.delete(e.pointerId);
+
+    // If finishing a pinch down to 1 finger, smoothly transition to pan
+    if (lb.dragMode === 'pinch' && lb.pointers.size === 1) {
+      const remainingPt = [...lb.pointers.values()][0];
+      lb.dragMode = lb.scale > 1.02 ? 'pan' : null;
+      lb.dragStartX = remainingPt.x;
+      lb.dragStartY = remainingPt.y;
+      lb.dragStartTx = lb.tx;
+      lb.dragStartTy = lb.ty;
+      return;
+    }
+
+    if (lb.pointers.size === 0) {
+      const elapsed = Date.now() - lb.dragStartTime;
+      const moved = Math.hypot(e.clientX - lb.dragStartX, e.clientY - lb.dragStartY);
+
+      if (lb.dragMode === 'swipe') {
+        const velocity = Math.abs(lb.swipeDx) / Math.max(1, elapsed);
+        const shouldSwitch = Math.abs(lb.swipeDx) > 55 || (Math.abs(lb.swipeDx) > 28 && velocity > 0.35);
+        if (shouldSwitch && lb.swipeDx < 0 && lb.pos < lb.items.length - 1) {
+          goToLightboxPos(lb.pos + 1);
+        } else if (shouldSwitch && lb.swipeDx > 0 && lb.pos > 0) {
+          goToLightboxPos(lb.pos - 1);
+        } else {
+          lb.swipeDx = 0;
+          applyLightboxTransform(true);
+        }
+      } else if (lb.dragMode === null && moved < 12 && elapsed < 280) {
+        // Double-tap / double-click zoom toggle (1x <-> 2.5x at tapped point)
+        const now = Date.now();
+        if (
+          now - lb.lastTapTime < 310 &&
+          Math.hypot(e.clientX - lb.lastTapX, e.clientY - lb.lastTapY) < 42
+        ) {
+          lb.lastTapTime = 0;
+          if (lb.scale > 1.05) {
+            resetLightboxZoom(true);
+          } else {
+            zoomLightboxTo(2.5, e.clientX, e.clientY, true);
+          }
+        } else {
+          lb.lastTapTime = now;
+          lb.lastTapX = e.clientX;
+          lb.lastTapY = e.clientY;
+        }
+      } else if (lb.scale <= 1.02) {
+        resetLightboxZoom(true);
+      }
+
+      lb.dragMode = null;
+    }
   };
 
-  const hasCompare = Boolean(beforeUrl);
-  $('btn-compare-toggle').classList.toggle('hidden', !hasCompare);
-  $('preview-single').classList.remove('hidden');
-  $('preview-compare').classList.add('hidden');
-  $('btn-compare-toggle').textContent = 'So sánh Trước/Sau';
+  stage.addEventListener('pointerup', handlePointerEnd);
+  stage.addEventListener('pointercancel', handlePointerEnd);
 
-  if (hasCompare) {
-    $('compare-after').src = afterUrl;
-    $('compare-before').src = beforeUrl;
-    $('compare-slider').value = 50;
-    $('compare-before-wrap').style.clipPath = 'inset(0 50% 0 0)';
+  // Desktop mouse wheel zoom centered on cursor
+  stage.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+      zoomLightboxTo(lb.scale * factor, e.clientX, e.clientY, false);
+    },
+    { passive: false }
+  );
+
+  // Interactive Before/After Compare Drag (direct touch/mouse on image)
+  const compareStage = $('preview-compare');
+  let compareDragging = false;
+  const updateFromClientX = (clientX) => {
+    const rect = compareStage.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    updateCompareSplit((clientX - rect.left) / rect.width);
+  };
+  compareStage.addEventListener('pointerdown', (e) => {
+    compareDragging = true;
+    compareStage.setPointerCapture(e.pointerId);
+    updateFromClientX(e.clientX);
+  });
+  compareStage.addEventListener('pointermove', (e) => {
+    if (!compareDragging) return;
+    updateFromClientX(e.clientX);
+  });
+  const endCompare = () => {
+    compareDragging = false;
+  };
+  compareStage.addEventListener('pointerup', endCompare);
+  compareStage.addEventListener('pointercancel', endCompare);
+})();
+
+// Lightbox Buttons
+$('btn-preview-prev').onclick = () => goToLightboxPos(lb.pos - 1);
+$('btn-stage-prev').onclick = () => goToLightboxPos(lb.pos - 1);
+$('btn-preview-next').onclick = () => goToLightboxPos(lb.pos + 1);
+$('btn-stage-next').onclick = () => goToLightboxPos(lb.pos + 1);
+$('btn-mode-zoom').onclick = () => setLightboxMode(false);
+$('btn-mode-compare').onclick = () => setLightboxMode(true);
+$('btn-zoom-in').onclick = () => zoomLightboxTo(lb.scale + 0.5, null, null, true);
+$('btn-zoom-out').onclick = () => zoomLightboxTo(lb.scale - 0.5, null, null, true);
+$('btn-zoom-reset').onclick = () => resetLightboxZoom(true);
+
+$('btn-preview-download').onclick = () => {
+  const item = lb.items[lb.pos];
+  if (item) downloadSingleResult(item);
+};
+$('btn-preview-share').onclick = () => {
+  const item = lb.items[lb.pos];
+  if (item) shareImageItems([item], $('btn-preview-share'));
+};
+$('btn-preview-delete').onclick = () => {
+  const item = lb.items[lb.pos];
+  if (!item || !item.canDelete || !item.relPath) return;
+  showConfirmDialog({
+    title: 'Xóa ảnh này?',
+    message: `Ảnh "${item.title}" sẽ bị xóa khỏi bộ sưu tập.`,
+    okText: 'Xóa',
+    onConfirm: async () => {
+      await deleteGalleryRelPaths([item.relPath]);
+      lb.items.splice(lb.pos, 1);
+      showToast('Đã xóa ảnh khỏi bộ sưu tập.', 'success', 2000);
+      if (lb.items.length === 0) {
+        closeLightbox();
+      } else {
+        lb.pos = clampVal(lb.pos, 0, lb.items.length - 1);
+        resetLightboxZoom(false);
+        renderLightboxCurrent();
+      }
+    },
+  });
+};
+
+// Keyboard Shortcuts (ArrowLeft / ArrowRight / Escape / + / - / 0)
+document.addEventListener('keydown', (e) => {
+  if (!lb.open) {
+    if (e.key === 'Escape') {
+      document.querySelectorAll('.modal:not(.hidden)').forEach((m) => m.classList.add('hidden'));
+    }
+    return;
   }
-  $('modal-preview').classList.remove('hidden');
-}
+  if (e.key === 'Escape') {
+    closeLightbox();
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    goToLightboxPos(lb.pos - 1);
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    goToLightboxPos(lb.pos + 1);
+  } else if (!lb.compareMode && (e.key === '+' || e.key === '=')) {
+    e.preventDefault();
+    zoomLightboxTo(lb.scale + 0.5, null, null, true);
+  } else if (!lb.compareMode && e.key === '-') {
+    e.preventDefault();
+    zoomLightboxTo(lb.scale - 0.5, null, null, true);
+  } else if (!lb.compareMode && e.key === '0') {
+    e.preventDefault();
+    resetLightboxZoom(true);
+  }
+});
 
 function wireDropzone(el, onDropFiles) {
   el.addEventListener('dragover', (e) => {
@@ -1729,30 +2544,92 @@ function wireDropzone(el, onDropFiles) {
 }
 
 // ===========================================================================
-// EVENT BINDINGS
+// EVENT BINDINGS (DESKTOP + MOBILE SYNC)
 // ===========================================================================
-document.querySelectorAll('.tab').forEach((btn) => {
-  btn.onclick = () => {
-    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
-    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
-    btn.classList.add('active');
-    $(`tab-${btn.dataset.tab}`).classList.add('active');
-    if (btn.dataset.tab === 'gallery') loadGallery();
-  };
+function switchMainTab(tabName) {
+  document.querySelectorAll('.tab, .bottom-nav-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tabName);
+  });
+  document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+  $(`tab-${tabName}`).classList.add('active');
+  if (tabName === 'gallery') loadGallery();
+}
+
+document.querySelectorAll('.tab, .bottom-nav-btn').forEach((btn) => {
+  btn.onclick = () => switchMainTab(btn.dataset.tab);
 });
 
 $('btn-settings').onclick = () => $('modal-settings').classList.remove('hidden');
 $('btn-folder-hint').onclick = () => $('modal-settings').classList.remove('hidden');
 $('btn-account').onclick = () => $('modal-account').classList.remove('hidden');
+$('btn-need-login').onclick = () => $('modal-account').classList.remove('hidden');
 $('btn-bridge').onclick = () => $('modal-bridge').classList.remove('hidden');
+
 document.querySelectorAll('.modal-close').forEach((btn) => {
-  btn.onclick = () => $(btn.dataset.close).classList.add('hidden');
+  btn.onclick = () => {
+    if (btn.dataset.close === 'modal-preview') closeLightbox();
+    else $(btn.dataset.close).classList.add('hidden');
+  };
 });
 document.querySelectorAll('.modal').forEach((m) => {
   m.addEventListener('click', (e) => {
-    if (e.target === m) m.classList.add('hidden');
+    if (e.target === m) {
+      if (m.id === 'modal-preview') closeLightbox();
+      else m.classList.add('hidden');
+    }
   });
 });
+
+// Confirm modal
+$('btn-confirm-cancel').onclick = () => {
+  confirmCallback = null;
+  $('modal-confirm').classList.add('hidden');
+};
+$('btn-confirm-ok').onclick = async () => {
+  const fn = confirmCallback;
+  confirmCallback = null;
+  $('modal-confirm').classList.add('hidden');
+  if (typeof fn === 'function') await fn();
+};
+
+// Preset name modal
+$('form-preset-name').onsubmit = async (e) => {
+  e.preventDefault();
+  const val = $('preset-name-input').value;
+  $('modal-preset-name').classList.add('hidden');
+  await saveCurrentPresetWithName(val);
+};
+
+// Error detail modal retry button
+$('btn-error-retry').onclick = () => {
+  $('modal-error-detail').classList.add('hidden');
+  $('btn-retry-errors').click();
+};
+
+// Face card tap to choose face + zoom button to inspect face
+$('face-dropzone').onclick = (e) => {
+  if (e.target.closest('#btn-face-zoom')) return;
+  if (appState?.isRunning) return;
+  $('input-face').click();
+};
+$('btn-face-zoom').onclick = (e) => {
+  e.stopPropagation();
+  if (!appState?.sourceFace?.url) return;
+  openLightbox(
+    [
+      {
+        url: appState.sourceFace.url,
+        beforeUrl: null,
+        title: appState.sourceFace.name || 'Khuôn mặt gốc',
+        subtitle: 'Ảnh khuôn mặt gốc',
+        relPath: null,
+        idx: 1,
+        canDelete: false,
+      },
+    ],
+    0
+  );
+};
 
 // Zero-server bridge modal buttons
 $('btn-copy-bookmarklet').onclick = async () => {
@@ -1806,8 +2683,16 @@ wireDropzone($('targets-dropzone'), (files) =>
 );
 
 // Presets & Batch
-$('btn-save-preset').onclick = saveCurrentPreset;
-$('btn-clear-targets').onclick = clearAllTargets;
+$('btn-save-preset').onclick = openPresetNameModal;
+$('btn-clear-targets').onclick = () => {
+  if (!appState?.targets?.length) return;
+  showConfirmDialog({
+    title: 'Xóa danh sách ảnh?',
+    message: `Xóa toàn bộ ${appState.targets.length} ảnh khỏi danh sách chờ (ảnh đã lưu trong Bộ sưu tập sẽ không bị xóa).`,
+    okText: 'Xóa hết',
+    onConfirm: clearAllTargets,
+  });
+};
 $('btn-start').onclick = () => {
   if (isStandaloneMode) runStandaloneBatch(false);
   else
@@ -1847,6 +2732,13 @@ document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ folderMode: btn.dataset.folder });
 });
 $('pref-auto-retry').onchange = (e) => savePrefsPatch({ autoRetry: e.target.checked });
+$('pref-keep-screen-on').onchange = (e) => savePrefsPatch({ keepScreenOn: e.target.checked });
+$('pref-notify-done').onchange = (e) => {
+  savePrefsPatch({ notifyOnDone: e.target.checked });
+  if (e.target.checked && 'Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {});
+  }
+};
 $('pref-custom-folder').oninput = (e) => savePrefsPatch({ customFolderName: e.target.value });
 $('pref-auto-credits').onchange = (e) => savePrefsPatch({ autoUseCredits: e.target.checked });
 $('pref-auto-checkin').onchange = (e) => savePrefsPatch({ autoDailyCheckIn: e.target.checked });
@@ -1941,15 +2833,33 @@ $('form-email-login').onsubmit = async (e) => {
   }
 };
 
-// Gallery & Batch download actions
+// Gallery & Batch download / selection actions
 $('btn-download-batch').onclick = () =>
   downloadZipResults({ scope: 'batch', btn: $('btn-download-batch') });
-$('btn-gallery-download-all').onclick = () =>
+$('btn-gallery-download-all').onclick = () => {
+  const visible = getVisibleGalleryEntries();
+  if (visible.length === 0) return;
   downloadZipResults({
     scope: 'gallery',
-    folder: $('gallery-folder-filter').value,
+    relPaths: visible.map((e) => e.relPath),
     btn: $('btn-gallery-download-all'),
   });
+};
+$('btn-gallery-select-mode').onclick = () => {
+  gallerySelectionMode = true;
+  renderGalleryGrid();
+};
+$('btn-gallery-exit-select').onclick = exitGallerySelectionMode;
+$('btn-gallery-select-all').onclick = () => {
+  const visible = getVisibleGalleryEntries();
+  const allSelected = visible.length > 0 && visible.every((e) => selectedGallery.has(e.relPath));
+  if (allSelected) {
+    visible.forEach((e) => selectedGallery.delete(e.relPath));
+  } else {
+    visible.forEach((e) => selectedGallery.add(e.relPath));
+  }
+  renderGalleryGrid();
+};
 $('btn-gallery-download-selected').onclick = () => {
   if (selectedGallery.size === 0) return;
   downloadZipResults({
@@ -1957,33 +2867,27 @@ $('btn-gallery-download-selected').onclick = () => {
     btn: $('btn-gallery-download-selected'),
   });
 };
-$('gallery-folder-filter').onchange = renderGalleryGrid;
-$('btn-gallery-refresh').onclick = loadGallery;
-$('btn-gallery-delete-selected').onclick = async () => {
+$('btn-gallery-share-selected').onclick = () => {
   if (selectedGallery.size === 0) return;
-  if (isStandaloneMode) {
-    for (const rel of selectedGallery) await idbDelete('gallery', rel);
-  } else {
-    await api('/api/gallery/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ relPaths: [...selectedGallery] }),
-    });
-  }
-  selectedGallery.clear();
-  loadGallery();
+  const items = galleryEntries
+    .filter((e) => selectedGallery.has(e.relPath))
+    .map((e, i) => ({ url: e.url, relPath: e.relPath, idx: i + 1 }));
+  shareImageItems(items, $('btn-gallery-share-selected'));
 };
-
-// Compare toggle & slider
-$('btn-compare-toggle').onclick = () => {
-  const isCompare = !$('preview-compare').classList.contains('hidden');
-  $('preview-compare').classList.toggle('hidden', isCompare);
-  $('preview-single').classList.toggle('hidden', !isCompare);
-  $('btn-compare-toggle').textContent = isCompare ? 'So sánh Trước/Sau' : 'Xem kết quả';
-};
-$('compare-slider').oninput = (e) => {
-  const rightPct = 100 - Number(e.target.value);
-  $('compare-before-wrap').style.clipPath = `inset(0 ${rightPct}% 0 0)`;
+$('btn-gallery-refresh').onclick = loadGallery;
+$('btn-gallery-delete-selected').onclick = () => {
+  if (selectedGallery.size === 0) return;
+  const count = selectedGallery.size;
+  showConfirmDialog({
+    title: `Xóa ${count} ảnh đã chọn?`,
+    message: `Bạn có chắc muốn xóa ${count} ảnh khỏi Bộ sưu tập? Hành động này không thể hoàn tác.`,
+    okText: `Xóa (${count})`,
+    onConfirm: async () => {
+      await deleteGalleryRelPaths([...selectedGallery]);
+      exitGallerySelectionMode();
+      showToast(`Đã xóa ${count} ảnh.`, 'success');
+    },
+  });
 };
 
 // ===========================================================================

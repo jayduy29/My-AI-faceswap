@@ -30,6 +30,7 @@ const defaultPrefs = {
   maxBatchLimit: 100, // 0 = không giới hạn
   concurrency: 3, // 1 | 2 | 3 ảnh xử lý cùng lúc
   autoRetry: true,
+  keepScreenOn: true,
   notifyOnDone: true,
   folderMode: 'defaultRoot', // defaultRoot | byDate | custom
   customFolderName: '',
@@ -1956,6 +1957,7 @@ app.post('/api/prefs', async (req, res) => {
     prefs.concurrency = Math.floor(b.concurrency);
   }
   if (typeof b.autoRetry === 'boolean') prefs.autoRetry = b.autoRetry;
+  if (typeof b.keepScreenOn === 'boolean') prefs.keepScreenOn = b.keepScreenOn;
   if (typeof b.notifyOnDone === 'boolean') prefs.notifyOnDone = b.notifyOnDone;
   if (['defaultRoot', 'byDate', 'custom'].includes(b.folderMode)) {
     prefs.folderMode = b.folderMode;
