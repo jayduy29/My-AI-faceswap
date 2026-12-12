@@ -2376,6 +2376,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           if (
             lower.includes('request repeated') ||
             lower.includes('repeated request') ||
+            lower.includes('request aborted') ||
+            lower.includes('aborted') ||
+            lower.includes('network error') ||
+            lower.includes('timeout') ||
             lower.includes('too many request') ||
             lower.includes('frequently') ||
             lower.includes('please wait') ||

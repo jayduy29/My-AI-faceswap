@@ -304,7 +304,7 @@
         if (lower.includes('page has expired') || lower.includes('token mismatch') || lower.includes('csrf') || lower.includes('page expired')) {
           return 'PAGE_EXPIRED';
         }
-        if (lower.includes('request repeated') || lower.includes('repeated request') || lower.includes('too many request') || lower.includes('frequently') || lower.includes('please wait') || lower.includes('busy') || lower.includes('overloaded')) {
+        if (lower.includes('request repeated') || lower.includes('repeated request') || lower.includes('request aborted') || lower.includes('aborted') || lower.includes('network error') || lower.includes('timeout') || lower.includes('too many request') || lower.includes('frequently') || lower.includes('please wait') || lower.includes('busy') || lower.includes('overloaded')) {
           return 'REQUEST_REPEATED';
         }
         return null;

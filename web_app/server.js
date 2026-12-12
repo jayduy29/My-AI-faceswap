@@ -247,6 +247,7 @@ async function ensureBrowser({ headless = true } = {}) {
       {
         headless,
         userAgent: MOBILE_UA,
+        locale: 'vi-VN',
         viewport: { width: 430, height: 900 },
         args: [
           '--disable-blink-features=AutomationControlled',
@@ -254,9 +255,39 @@ async function ensureBrowser({ headless = true } = {}) {
           '--disable-setuid-sandbox',
           '--disable-dev-shm-usage',
           '--disable-gpu',
+          '--disable-extensions',
+          '--disable-background-networking',
+          '--disable-renderer-backgrounding',
+          '--disable-backgrounding-occluded-windows',
         ],
       }
     );
+    await browserContext.addInitScript(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      Object.defineProperty(navigator, 'languages', {
+        get: () => ['vi-VN', 'vi', 'en-US', 'en'],
+      });
+      if (!window.chrome) window.chrome = { runtime: {} };
+    });
+    // Chặn các script quảng cáo/tracking nặng để tiết kiệm RAM/CPU trên Render Free (không chặn aifaceswap.io, Cloudflare hay CDN ảnh)
+    const blockedHosts = [
+      'googletagmanager.com',
+      'google-analytics.com',
+      'googlesyndication.com',
+      'doubleclick.net',
+      'googleadservices.com',
+      'connect.facebook.net',
+      'clarity.ms',
+      'hotjar.com',
+      'adservice.google.',
+    ];
+    await browserContext.route('**/*', (route) => {
+      const url = route.request().url().toLowerCase();
+      if (blockedHosts.some((h) => url.includes(h))) {
+        return route.abort();
+      }
+      return route.continue();
+    });
     browserContext.on('close', () => {
       browserContext = null;
       browserPage = null;
@@ -284,7 +315,17 @@ async function loadFreshPage() {
     });
   } catch (_) {}
 
-  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  try {
+    await page.goto(TARGET_URL, { waitUntil: 'load', timeout: 25000 });
+  } catch (_) {
+    // Nếu sự kiện load quá 25s vẫn tiếp tục kiểm tra DOM/MYGLOBAL bên dưới
+  }
+  await page
+    .waitForFunction(
+      () => Boolean(window.MYGLOBAL && document.querySelector('#faceswap')),
+      { timeout: 12000 }
+    )
+    .catch(() => {});
   lastPageLoadAt = Date.now();
   await page.waitForTimeout(1500);
 }
@@ -1032,6 +1073,10 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
         if (
           lower.includes('request repeated') ||
           lower.includes('repeated request') ||
+          lower.includes('request aborted') ||
+          lower.includes('aborted') ||
+          lower.includes('network error') ||
+          lower.includes('timeout') ||
           lower.includes('too many request') ||
           lower.includes('frequently') ||
           lower.includes('please wait') ||

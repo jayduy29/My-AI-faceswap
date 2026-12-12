@@ -1136,17 +1136,47 @@ function showAccMsg(msg) {
 // ===========================================================================
 // UNIFIED ACTIONS (Standalone vs Local Server)
 // ===========================================================================
+async function compressImageFile(file, maxDim = 1600, quality = 0.88) {
+  if (!file || !file.type || !file.type.startsWith('image/')) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    let { width, height } = bitmap;
+    if (width <= maxDim && height <= maxDim && file.size <= 900 * 1024) {
+      bitmap.close();
+      return file;
+    }
+    const scale = Math.min(1, maxDim / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    bitmap.close();
+    const blob = await new Promise((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', quality)
+    );
+    if (!blob || blob.size === 0) return file;
+    const baseName = (file.name || 'image').replace(/\.[^.]+$/, '');
+    return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+  } catch (_) {
+    return file;
+  }
+}
+
 async function uploadFaceFile(file) {
   if (!file) return;
+  const compressed = await compressImageFile(file);
   if (isStandaloneMode) {
     if (localState.isRunning) return;
     if (localState.sourceFace && !localState.sourceFace.presetId) {
       URL.revokeObjectURL(localState.sourceFace.url);
     }
     localState.sourceFace = {
-      blob: file,
-      name: file.name || 'source.jpg',
-      url: URL.createObjectURL(file),
+      blob: compressed,
+      name: compressed.name || 'source.jpg',
+      url: URL.createObjectURL(compressed),
       presetId: null,
     };
     localState.prefs.lastPresetId = '';
@@ -1155,7 +1185,7 @@ async function uploadFaceFile(file) {
     return;
   }
   const fd = new FormData();
-  fd.append('face', file);
+  fd.append('face', compressed);
   await api('/api/source-face', { method: 'POST', body: fd });
 }
 
@@ -1215,16 +1245,21 @@ async function deletePreset(id) {
 
 async function uploadTargetFiles(files, append) {
   if (!files || files.length === 0) return;
+  const rawArr = Array.from(files);
+  const compressedArr = [];
+  $('status-log').textContent = `Đang tối ưu ${rawArr.length} ảnh trước khi tải lên...`;
+  for (const f of rawArr) {
+    compressedArr.push(await compressImageFile(f));
+  }
   if (isStandaloneMode) {
     if (localState.isRunning) return;
-    const arr = Array.from(files);
     const hasLimit = localState.prefs.maxBatchLimit > 0;
     const remaining = hasLimit
       ? append
         ? Math.max(0, localState.prefs.maxBatchLimit - localState.targets.length)
         : localState.prefs.maxBatchLimit
-      : arr.length;
-    const picked = hasLimit ? arr.slice(0, remaining) : arr;
+      : compressedArr.length;
+    const picked = hasLimit ? compressedArr.slice(0, remaining) : compressedArr;
     const items = picked.map((f) => ({
       id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       file: f,
@@ -1250,10 +1285,15 @@ async function uploadTargetFiles(files, append) {
     emitLocalState();
     return;
   }
-  const fd = new FormData();
-  fd.append('append', append ? 'true' : 'false');
-  for (const f of files) fd.append('targets', f);
-  await api('/api/targets', { method: 'POST', body: fd });
+  // Gửi theo từng lô nhỏ 15 ảnh để tránh giới hạn timeout/kích thước request khi chọn 50-100+ ảnh
+  const chunkSize = 15;
+  for (let start = 0; start < compressedArr.length; start += chunkSize) {
+    const chunk = compressedArr.slice(start, start + chunkSize);
+    const fd = new FormData();
+    fd.append('append', append || start > 0 ? 'true' : 'false');
+    for (const f of chunk) fd.append('targets', f);
+    await api('/api/targets', { method: 'POST', body: fd });
+  }
 }
 
 async function removeTarget(id) {
