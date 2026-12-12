@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: my-ai-faceswap-web
+    runtime: docker
+    rootDir: web_app
+    dockerfilePath: ./Dockerfile
+    plan: free
+    envVars:
+      - key: PORT
+        value: "7860"
