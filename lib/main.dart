@@ -39,6 +39,9 @@ class BatchItem {
   String? savedUri;
   String? errorMessage;
 
+  bool get hasResult =>
+      resultBytes != null || (savedUri != null && savedUri!.isNotEmpty);
+
   BatchItem({
     required this.file,
     this.status = ItemStatus.waiting,
@@ -52,6 +55,12 @@ class _ImageFormat {
   final String ext;
   final String mime;
   const _ImageFormat(this.ext, this.mime);
+}
+
+class _PreparedTarget {
+  final String base64;
+  final _ImageFormat fmt;
+  const _PreparedTarget(this.base64, this.fmt);
 }
 
 class GalleryEntry {
@@ -248,6 +257,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   bool _hitNeedLogin = false;
   bool _autoUseCredits = true;
   bool _autoDailyCheckIn = true;
+  bool _autoSwitchAccount = true;
   bool _prefsLoaded = false;
   String _lastAutoCheckInUtcDate = '';
   Timer? _loginWatchTimer;
@@ -255,6 +265,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   String? _appDataDir;
   List<FacePreset> _facePresets = [];
   String? _selectedPresetId;
+  int _maxBatchLimit = 100; // 0 = không giới hạn
   bool _autoRetry = true;
   bool _keepScreenOn = true;
   bool _notifyOnDone = true;
@@ -318,6 +329,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             );
             if (mounted) {
               setState(() {
+                if (decoded.containsKey('maxBatchLimit')) {
+                  final rawLimit = decoded['maxBatchLimit'];
+                  final parsed = rawLimit is int
+                      ? rawLimit
+                      : int.tryParse(rawLimit.toString());
+                  if (parsed != null && parsed >= 0) {
+                    _maxBatchLimit = parsed;
+                  }
+                }
                 if (decoded.containsKey('autoRetry')) {
                   _autoRetry = decoded['autoRetry'] != false;
                 }
@@ -336,6 +356,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 if (decoded.containsKey('autoDailyCheckIn')) {
                   _autoDailyCheckIn = decoded['autoDailyCheckIn'] != false;
                 }
+                if (decoded.containsKey('autoSwitchAccount')) {
+                  _autoSwitchAccount = decoded['autoSwitchAccount'] != false;
+                }
                 _prefsLoaded = true;
               });
             }
@@ -353,6 +376,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     try {
       final prefsFile = File('$dir/app_prefs.json');
       await prefsFile.writeAsString(jsonEncode({
+        'maxBatchLimit': _maxBatchLimit,
         'autoRetry': _autoRetry,
         'keepScreenOn': _keepScreenOn,
         'notifyOnDone': _notifyOnDone,
@@ -360,6 +384,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'customFolderName': _customFolderName,
         'autoUseCredits': _autoUseCredits,
         'autoDailyCheckIn': _autoDailyCheckIn,
+        'autoSwitchAccount': _autoSwitchAccount,
         'lastPresetId': _selectedPresetId ?? '',
       }));
     } catch (_) {}
@@ -659,6 +684,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       if (!mounted) return;
       if (bytes != null && bytes.isNotEmpty) {
         setState(() {
+          if (_thumbCache.length >= 180) {
+            _thumbCache.remove(_thumbCache.keys.first);
+          }
           _thumbCache[uri] = bytes;
         });
       } else {
@@ -755,6 +783,40 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     return const _ImageFormat('jpg', 'image/jpeg');
   }
 
+  void _prependGalleryEntry(String uri, String filename, String album) {
+    if (uri.isEmpty || !mounted) return;
+    String folder = '';
+    if (album.length > _albumName.length && album.startsWith('$_albumName/')) {
+      folder = album.substring(_albumName.length + 1);
+    }
+    setState(() {
+      _galleryEntries = [
+        GalleryEntry(uri: uri, name: filename, folder: folder),
+        ..._galleryEntries.where((e) => e.uri != uri),
+      ];
+    });
+  }
+
+  Future<Uint8List?> _resolveBatchItemBytes(BatchItem item) async {
+    if (item.resultBytes != null && item.resultBytes!.isNotEmpty) {
+      return item.resultBytes;
+    }
+    final uri = item.savedUri;
+    if (uri == null || uri.isEmpty) return null;
+    final fromChannel = await _readGalleryImageBytes(uri);
+    if (fromChannel != null && fromChannel.isNotEmpty) {
+      return fromChannel;
+    }
+    try {
+      final f = File(uri);
+      if (await f.exists()) {
+        final bytes = await f.readAsBytes();
+        if (bytes.isNotEmpty) return bytes;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<String?> _saveImageToGallery(
     Uint8List bytes,
     int index, {
@@ -772,6 +834,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'mimeType': format.mime,
         'album': album,
       });
+      if (uri != null && uri.isNotEmpty) {
+        _prependGalleryEntry(uri, filename, album);
+      }
       return uri;
     } catch (_) {
       // Fallback nếu chạy ngoài Android hoặc kênh native chưa sẵn sàng
@@ -784,6 +849,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       }
       final file = File('${dir.path}/$filename');
       await file.writeAsBytes(bytes);
+      _prependGalleryEntry(file.path, filename, album);
       return file.path;
     } catch (_) {
       final fallbackDir = Directory('/storage/emulated/0/Download');
@@ -794,6 +860,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       await file.writeAsBytes(bytes);
       return file.path;
     }
+  }
+
+  String _targetCountLabel([int? count]) {
+    final int c = count ?? _targets.length;
+    return _maxBatchLimit > 0 ? '$c/$_maxBatchLimit' : '$c';
   }
 
   Future<void> _pickSourceFace() async {
@@ -815,12 +886,18 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
   Future<void> _pickTargets({bool append = false}) async {
     if (_isRunning) return;
-    final int remainingSlots = append ? (20 - _targets.length) : 20;
-    if (remainingSlots <= 0) {
+    final bool hasLimit = _maxBatchLimit > 0;
+    final int? remainingSlots = hasLimit
+        ? (append ? (_maxBatchLimit - _targets.length) : _maxBatchLimit)
+        : null;
+    if (remainingSlots != null && remainingSlots <= 0) {
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
-          const SnackBar(content: Text('Đã đạt tối đa 20 ảnh trong danh sách')),
+          SnackBar(
+            content:
+                Text('Đã đạt tối đa $_maxBatchLimit ảnh trong danh sách'),
+          ),
         );
       return;
     }
@@ -848,24 +925,26 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     if (pickedList.isEmpty || !mounted) return;
     if (append) {
       final existingPaths = _targets.map((e) => e.file.path).toSet();
-      final additions = pickedList
-          .where((x) => !existingPaths.contains(x.path))
-          .take(remainingSlots)
-          .map((x) => BatchItem(file: File(x.path)))
-          .toList();
+      Iterable<XFile> filtered =
+          pickedList.where((x) => !existingPaths.contains(x.path));
+      if (remainingSlots != null) {
+        filtered = filtered.take(remainingSlots);
+      }
+      final additions =
+          filtered.map((x) => BatchItem(file: File(x.path))).toList();
       if (additions.isEmpty) return;
       setState(() {
         _targets = [..._targets, ...additions];
         _completedCount =
             _targets.where((item) => item.status == ItemStatus.done).length;
-        _statusLog = 'Đã thêm ${additions.length} ảnh (${_targets.length}/20)';
+        _statusLog =
+            'Đã thêm ${additions.length} ảnh (${_targetCountLabel()})';
       });
     } else {
+      final Iterable<XFile> selected =
+          hasLimit ? pickedList.take(_maxBatchLimit) : pickedList;
       setState(() {
-        _targets = pickedList
-            .take(20)
-            .map((x) => BatchItem(file: File(x.path)))
-            .toList();
+        _targets = selected.map((x) => BatchItem(file: File(x.path))).toList();
         _completedCount = 0;
         _runTotalCount = 0;
         _runProcessedCount = 0;
@@ -887,7 +966,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         _itemDurationMs.clear();
         _statusLog = 'Sẵn sàng';
       } else {
-        _statusLog = 'Còn ${_targets.length}/20 ảnh — sẵn sàng chạy';
+        _statusLog = 'Còn ${_targetCountLabel()} ảnh — sẵn sàng chạy';
       }
     });
   }
@@ -1128,6 +1207,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             if (decoded.containsKey('autoDailyCheckIn')) {
               _autoDailyCheckIn = decoded['autoDailyCheckIn'] != false;
             }
+            if (decoded.containsKey('autoSwitchAccount')) {
+              _autoSwitchAccount = decoded['autoSwitchAccount'] != false;
+            }
           });
         }
       }
@@ -1140,6 +1222,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       final payload = jsonEncode({
         'autoUseCredits': _autoUseCredits,
         'autoDailyCheckIn': _autoDailyCheckIn,
+        'autoSwitchAccount': _autoSwitchAccount,
       });
       await _webController!.evaluateJavascript(
         source:
@@ -1336,8 +1419,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     return _AccountSyncResult(active: _account, saved: _savedAccounts);
   }
 
-  Future<Map<String, dynamic>> _switchSavedAccount(String targetKey) async {
-    if (_isRunning) {
+  Future<Map<String, dynamic>> _switchSavedAccount(
+    String targetKey, {
+    bool allowWhileRunning = false,
+  }) async {
+    if (_isRunning && !allowWhileRunning) {
       return {
         'ok': false,
         'message': 'Hãy dừng tiến trình tạo ảnh trước khi chuyển tài khoản.',
@@ -1866,10 +1952,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         initialSavedAccounts: _savedAccounts,
         autoUseCredits: _autoUseCredits,
         autoDailyCheckIn: _autoDailyCheckIn,
+        autoSwitchAccount: _autoSwitchAccount,
         isBatchRunning: _isRunning,
         onRefreshAccount: _refreshAccountState,
         onCheckAllCredits: _checkAllSavedAccountsCredits,
-        onSwitchAccount: _switchSavedAccount,
+        onSwitchAccount: (key) => _switchSavedAccount(key),
         onRemoveAccount: _removeSavedAccount,
         onEmailLogin: _loginWithEmail,
         onGoogleLogin: () => _openWebLoginFlow(openModal: true),
@@ -1892,6 +1979,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           unawaited(_saveAccountPrefs());
           unawaited(_saveLocalPrefs());
         },
+        onToggleAutoSwitchAccount: (val) {
+          setState(() => _autoSwitchAccount = val);
+          unawaited(_saveAccountPrefs());
+          unawaited(_saveLocalPrefs());
+        },
       ),
     );
   }
@@ -1906,6 +1998,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       ),
       builder: (_) => _BatchSettingsBottomSheet(
         albumName: _albumName,
+        maxBatchLimit: _maxBatchLimit,
         autoRetry: _autoRetry,
         keepScreenOn: _keepScreenOn,
         notifyOnDone: _notifyOnDone,
@@ -1913,6 +2006,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         customFolderName: _customFolderName,
         sanitizeFolder: _sanitizeFolderName,
         onChanged: ({
+          required int maxBatchLimit,
           required bool autoRetry,
           required bool keepScreenOn,
           required bool notifyOnDone,
@@ -1920,6 +2014,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           required String customFolderName,
         }) {
           setState(() {
+            _maxBatchLimit = maxBatchLimit;
             _autoRetry = autoRetry;
             _keepScreenOn = keepScreenOn;
             _notifyOnDone = notifyOnDone;
@@ -1933,6 +2028,95 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         },
       ),
     );
+  }
+
+  Future<bool> _tryAutoSwitchAccountForBatch(
+    Set<String> exhaustedKeys, {
+    required bool checkedAllOnce,
+    required VoidCallback markCheckedAll,
+  }) async {
+    if (!_autoSwitchAccount || _savedAccounts.isEmpty || _webController == null) {
+      return false;
+    }
+    if (_account.key.isNotEmpty) {
+      exhaustedKeys.add(_account.key);
+    }
+
+    if (!checkedAllOnce) {
+      markCheckedAll();
+      if (mounted) {
+        setState(() {
+          _statusLog = 'Đang kiểm tra credits các tài khoản đã lưu...';
+        });
+      }
+      await _checkAllSavedAccountsCredits();
+      if (!mounted || !_isRunning) return false;
+    }
+
+    final List<SavedAccountInfo> candidates = _savedAccounts
+        .where((acc) =>
+            acc.key.isNotEmpty &&
+            !acc.expired &&
+            !exhaustedKeys.contains(acc.key))
+        .toList()
+      ..sort((a, b) {
+        final int scoreA = a.totalCredits +
+            (!a.claimedPoints && a.canClaimPoints > 0 ? a.canClaimPoints : 0);
+        final int scoreB = b.totalCredits +
+            (!b.claimedPoints && b.canClaimPoints > 0 ? b.canClaimPoints : 0);
+        return scoreB.compareTo(scoreA);
+      });
+
+    for (final candidate in candidates) {
+      if (!mounted || !_isRunning) return false;
+      final int potentialCredits = candidate.totalCredits +
+          (!candidate.claimedPoints && candidate.canClaimPoints > 0
+              ? candidate.canClaimPoints
+              : 0);
+      if (potentialCredits <= 0) {
+        exhaustedKeys.add(candidate.key);
+        continue;
+      }
+
+      if (mounted) {
+        setState(() {
+          _statusLog =
+              'Tài khoản hiện tại hết lượt — đang chuyển sang ${candidate.displayName}...';
+        });
+      }
+
+      final sw = await _switchSavedAccount(
+        candidate.key,
+        allowWhileRunning: true,
+      );
+      if (!mounted || !_isRunning) return false;
+
+      if (sw['ok'] != true) {
+        exhaustedKeys.add(candidate.key);
+        continue;
+      }
+
+      if (_autoDailyCheckIn &&
+          !_account.claimedPoints &&
+          _account.canClaimPoints > 0) {
+        await _claimDailyCredits();
+        if (!mounted || !_isRunning) return false;
+      }
+
+      if (_account.totalCredits > 0) {
+        if (mounted) {
+          setState(() {
+            _statusLog =
+                'Đã chuyển sang ${_account.displayName} (${_account.totalCredits} credits) — chạy tiếp...';
+          });
+        }
+        return true;
+      }
+
+      exhaustedKeys.add(candidate.key);
+    }
+
+    return false;
   }
 
   Future<Map<String, dynamic>> _injectAndStartSwap({
@@ -2059,6 +2243,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
         // 3. Nạp ảnh khuôn mặt (#faceImage) nếu chưa có hoặc cần nạp lại
         if (forceUploadSource || !document.getElementById('face-Image')) {
+          if (!sourceB64) {
+            return JSON.stringify({ ok: false, code: 'NEED_SOURCE_REUPLOAD', message: 'Cần nạp lại ảnh khuôn mặt gốc' });
+          }
           const clearFaceBtn = document.querySelector('#faceImage .badge-danger');
           if (clearFaceBtn && isVisible(clearFaceBtn)) {
             clearFaceBtn.click();
@@ -2371,6 +2558,77 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     bool wasCancelledByUser = false;
     int runSucceeded = 0;
     int runFailed = 0;
+    final Set<String> exhaustedAccountKeys = {};
+    bool checkedAllAccountsOnce = false;
+    final List<Future<void>> pendingSaves = [];
+
+    Future<_PreparedTarget> prepareTarget(File file) async {
+      final Uint8List bytes = await file.readAsBytes();
+      final _ImageFormat fmt = _detectImageFormat(bytes);
+      return _PreparedTarget(base64Encode(bytes), fmt);
+    }
+
+    Future<void> downloadAndSaveResult({
+      required int itemIdx,
+      required String resultImgUrl,
+      required DateTime itemStart,
+    }) async {
+      String? downloadError;
+      for (int dlTry = 0; dlTry < 2; dlTry++) {
+        try {
+          final response = await http.get(
+            Uri.parse(resultImgUrl),
+            headers: const {
+              'Referer': _targetUrl,
+              'User-Agent': _mobileUserAgent,
+            },
+          ).timeout(const Duration(seconds: 30));
+
+          if (response.statusCode == 200 && response.bodyBytes.isNotEmpty) {
+            final bytes = response.bodyBytes;
+            final savedUri = await _saveImageToGallery(bytes, itemIdx + 1);
+            if (!mounted) return;
+            runSucceeded++;
+            _itemDurationMs
+                .add(DateTime.now().difference(itemStart).inMilliseconds);
+            setState(() {
+              // Giải phóng ảnh gốc khỏi RAM nếu đã lưu thành công vào thư viện
+              _targets[itemIdx].savedUri = savedUri;
+              _targets[itemIdx].resultBytes =
+                  (savedUri != null && savedUri.isNotEmpty) ? null : bytes;
+              _targets[itemIdx].status = ItemStatus.done;
+              _targets[itemIdx].errorMessage = null;
+              _completedCount = _targets
+                  .where((item) => item.status == ItemStatus.done)
+                  .length;
+              _runProcessedCount++;
+            });
+            if (savedUri != null && savedUri.isNotEmpty) {
+              unawaited(_ensureThumbnail(savedUri));
+            }
+            unawaited(_refreshAccountState());
+            return;
+          } else {
+            downloadError =
+                'Tải ảnh kết quả thất bại (HTTP ${response.statusCode})';
+          }
+        } catch (e) {
+          downloadError = 'Lỗi tải ảnh kết quả: $e';
+        }
+        if (dlTry == 0) {
+          await Future.delayed(const Duration(seconds: 2));
+        }
+      }
+
+      if (!mounted) return;
+      runFailed++;
+      setState(() {
+        _targets[itemIdx].status = ItemStatus.error;
+        _targets[itemIdx].errorMessage =
+            downloadError ?? 'Tải ảnh kết quả thất bại';
+        _runProcessedCount++;
+      });
+    }
 
     try {
       final Uint8List sourceBytes = await _sourceFace!.readAsBytes();
@@ -2378,14 +2636,18 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       final String sourceBase64 = base64Encode(sourceBytes);
       final int maxAttempts = _autoRetry ? 3 : 1;
 
-      for (final int i in indicesToRun) {
+      Future<_PreparedTarget>? prefetchedNext;
+      int? prefetchedIdx;
+
+      for (int pos = 0; pos < indicesToRun.length; pos++) {
+        final int i = indicesToRun[pos];
         if (!mounted || !_isRunning) {
           wasCancelledByUser = true;
           break;
         }
 
         final DateTime itemStart = DateTime.now();
-        bool itemSucceeded = false;
+        bool itemDispatched = false;
         String? finalError;
 
         setState(() {
@@ -2393,13 +2655,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           _targets[i].errorMessage = null;
         });
 
-        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        int attempt = 0;
+        while (attempt < maxAttempts) {
           if (!mounted || !_isRunning) {
             wasCancelledByUser = true;
             break;
           }
 
           bool shouldRetry = false;
+          bool freeRetry = false;
           String? attemptError;
 
           setState(() {
@@ -2419,18 +2683,26 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               needSourceUpload = true;
             }
 
-            final Uint8List targetBytes = await _targets[i].file.readAsBytes();
-            final _ImageFormat targetFmt = _detectImageFormat(targetBytes);
-            final String targetBase64 = base64Encode(targetBytes);
+            final _PreparedTarget prepared =
+                (prefetchedIdx == i && prefetchedNext != null)
+                    ? await prefetchedNext
+                    : await prepareTarget(_targets[i].file);
+            prefetchedNext = null;
+            prefetchedIdx = null;
+
+            if (!mounted || !_isRunning) {
+              wasCancelledByUser = true;
+              break;
+            }
 
             setState(() => _statusLog =
                 'Đang nạp ảnh ${i + 1}/${_targets.length} lên web...');
 
             final Map<String, dynamic> startRes = await _injectAndStartSwap(
-              targetB64: targetBase64,
-              targetName: 'target_$i.${targetFmt.ext}',
-              targetMime: targetFmt.mime,
-              sourceB64: sourceBase64,
+              targetB64: prepared.base64,
+              targetName: 'target_$i.${prepared.fmt.ext}',
+              targetMime: prepared.fmt.mime,
+              sourceB64: needSourceUpload ? sourceBase64 : '',
               sourceName: 'source.${sourceFmt.ext}',
               sourceMime: sourceFmt.mime,
               forceUploadSource: needSourceUpload,
@@ -2442,13 +2714,29 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             }
 
             if (startRes['ok'] != true) {
-              attemptError =
-                  '${startRes['code'] ?? 'ERR'}: ${startRes['message'] ?? 'Không rõ lỗi'}';
-              needPageReload = true;
-              shouldRetry = true;
+              final String errCode = (startRes['code'] ?? 'ERR').toString();
+              if (errCode == 'NEED_SOURCE_REUPLOAD' && !needSourceUpload) {
+                needSourceUpload = true;
+                freeRetry = true;
+                shouldRetry = true;
+              } else {
+                attemptError =
+                    '$errCode: ${startRes['message'] ?? 'Không rõ lỗi'}';
+                needPageReload = true;
+                shouldRetry = true;
+              }
             } else {
               needSourceUpload = false;
               final String prevUrl = (startRes['prevUrl'] ?? '').toString();
+
+              // Đọc & mã hóa sẵn ảnh kế tiếp trong lúc chờ AI xử lý ảnh hiện tại
+              if (pos + 1 < indicesToRun.length) {
+                final int nextIdx = indicesToRun[pos + 1];
+                if (prefetchedIdx != nextIdx) {
+                  prefetchedIdx = nextIdx;
+                  prefetchedNext = prepareTarget(_targets[nextIdx].file);
+                }
+              }
 
               setState(() => _statusLog =
                   'AI đang xử lý ảnh ${i + 1}/${_targets.length}...');
@@ -2470,22 +2758,40 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 );
                 final String status = (poll['status'] ?? 'RUNNING').toString();
 
-                if (status == 'NEED_LOGIN') {
-                  pollError =
-                      'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
-                  hitLimitOrAuth = true;
-                  if (mounted) {
-                    setState(() => _hitNeedLogin = true);
+                if (status == 'NEED_LOGIN' || status == 'OUT_OF_CREDITS') {
+                  final bool switched = await _tryAutoSwitchAccountForBatch(
+                    exhaustedAccountKeys,
+                    checkedAllOnce: checkedAllAccountsOnce,
+                    markCheckedAll: () => checkedAllAccountsOnce = true,
+                  );
+                  if (!mounted || !_isRunning) {
+                    wasCancelledByUser = true;
+                    break;
                   }
-                  break;
-                } else if (status == 'OUT_OF_CREDITS') {
-                  pollError =
-                      'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
-                  hitLimitOrAuth = true;
-                  if (mounted) {
-                    setState(() => _hitNeedLogin = false);
+                  if (switched) {
+                    needPageReload = true;
+                    needSourceUpload = true;
+                    freeRetry = true;
+                    shouldRetry = true;
+                    break;
                   }
-                  unawaited(_refreshAccountState(verifyWithServer: true));
+
+                  if (status == 'NEED_LOGIN') {
+                    pollError =
+                        'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
+                    if (mounted) {
+                      setState(() => _hitNeedLogin = true);
+                    }
+                  } else {
+                    pollError = _autoSwitchAccount && _savedAccounts.length > 1
+                        ? 'Tất cả tài khoản đã lưu đều hết credits.'
+                        : 'Tài khoản đã hết credits. Mở mục Tài khoản ở góc trên để nhận điểm hằng ngày hoặc nạp thêm.';
+                    if (mounted) {
+                      setState(() => _hitNeedLogin = false);
+                    }
+                    unawaited(_refreshAccountState(verifyWithServer: true));
+                  }
+                  hitLimitOrAuth = true;
                   break;
                 } else if (status == 'CREDIT_CONFIRM') {
                   pollError =
@@ -2532,43 +2838,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               }
 
               if (resultImgUrl != null) {
-                setState(() => _statusLog =
-                    'Đang tải & lưu ảnh ${i + 1}/${_targets.length}...');
-                final response = await http.get(
-                  Uri.parse(resultImgUrl),
-                  headers: const {
-                    'Referer': _targetUrl,
-                    'User-Agent': _mobileUserAgent,
-                  },
-                ).timeout(const Duration(seconds: 30));
-
-                if (response.statusCode == 200 &&
-                    response.bodyBytes.isNotEmpty) {
-                  final savedUri =
-                      await _saveImageToGallery(response.bodyBytes, i + 1);
-                  await _loadAppGallery();
-                  if (!mounted) break;
-                  setState(() {
-                    _targets[i].resultBytes = response.bodyBytes;
-                    _targets[i].savedUri = savedUri;
-                    _targets[i].status = ItemStatus.done;
-                    _completedCount = _targets
-                        .where((item) => item.status == ItemStatus.done)
-                        .length;
-                    _statusLog =
-                        'Đã lưu ảnh ${i + 1}/${_targets.length} vào Pictures/${_effectiveSaveAlbum()}!';
-                  });
-                  unawaited(_refreshAccountState());
-                  itemSucceeded = true;
-                  break;
-                } else {
-                  attemptError =
-                      'Tải ảnh kết quả thất bại (HTTP ${response.statusCode})';
-                  shouldRetry = true;
+                // Giới hạn tối đa 3 tác vụ tải/lưu chạy nền song song để tiết kiệm RAM
+                if (pendingSaves.length >= 3) {
+                  await pendingSaves.removeAt(0);
                 }
+                final Future<void> saveTask = downloadAndSaveResult(
+                  itemIdx: i,
+                  resultImgUrl: resultImgUrl,
+                  itemStart: itemStart,
+                );
+                pendingSaves.add(saveTask);
+                itemDispatched = true;
+                break;
               } else if (pollError != null) {
                 attemptError = pollError;
-              } else {
+              } else if (!freeRetry) {
                 attemptError = 'Quá thời gian chờ (90s) ở ảnh ${i + 1}';
                 needPageReload = true;
                 shouldRetry = true;
@@ -2589,6 +2873,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             break;
           }
 
+          if (freeRetry && shouldRetry) {
+            continue;
+          }
+
           if (shouldRetry && attempt + 1 < maxAttempts) {
             final int delaySec = attempt == 0 ? 4 : 7;
             setState(() {
@@ -2603,6 +2891,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               }
             }
             if (wasCancelledByUser) break;
+            attempt++;
           } else {
             finalError = attemptError;
             break;
@@ -2611,7 +2900,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
         if (wasCancelledByUser || !mounted || !_isRunning) {
           if (mounted &&
-              !itemSucceeded &&
+              !itemDispatched &&
               _targets[i].status == ItemStatus.processing) {
             setState(() {
               _targets[i].status = ItemStatus.waiting;
@@ -2621,12 +2910,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           break;
         }
 
-        if (itemSucceeded) {
-          runSucceeded++;
-          _itemDurationMs
-              .add(DateTime.now().difference(itemStart).inMilliseconds);
-          setState(() => _runProcessedCount++);
-        } else {
+        if (!itemDispatched) {
           runFailed++;
           setState(() {
             _targets[i].status = ItemStatus.error;
@@ -2640,6 +2924,19 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             break;
           }
         }
+      }
+
+      if (pendingSaves.isNotEmpty) {
+        if (mounted) {
+          setState(() {
+            _statusLog =
+                'Đang hoàn tất tải & lưu ${pendingSaves.length} ảnh cuối...';
+          });
+        }
+        await Future.wait(pendingSaves);
+      }
+      if (runSucceeded > 0) {
+        await _loadAppGallery();
       }
     } finally {
       unawaited(_setKeepScreenOn(false));
@@ -2669,12 +2966,22 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   }
 
   Future<void> _downloadSingleImage(BatchItem item, int index) async {
-    final bytes = item.resultBytes;
-    if (bytes == null) return;
+    final bytes = await _resolveBatchItemBytes(item);
+    if (bytes == null || bytes.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text('Không tìm thấy dữ liệu ảnh #${index + 1}'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      return;
+    }
     try {
       final savedUri = await _saveImageToGallery(bytes, index + 1);
       item.savedUri = savedUri;
-      await _loadAppGallery();
       if (!mounted) return;
       ScaffoldMessenger.of(context)
         ..hideCurrentSnackBar()
@@ -2699,13 +3006,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   }
 
   Future<void> _shareBatchItem(BatchItem item, int index) async {
-    final bytes = item.resultBytes;
-    if (bytes == null) return;
     try {
       if (item.savedUri == null || item.savedUri!.isEmpty) {
+        final bytes = await _resolveBatchItemBytes(item);
+        if (bytes == null || bytes.isEmpty) return;
         final uri = await _saveImageToGallery(bytes, index + 1);
         item.savedUri = uri;
-        await _loadAppGallery();
       }
       if (item.savedUri != null && item.savedUri!.isNotEmpty) {
         await _shareUris([item.savedUri!]);
@@ -2724,10 +3030,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   }
 
   void _showItemDialog(BatchItem item, int index) {
-    if (item.resultBytes != null) {
+    if (item.hasResult) {
       final List<int> doneIndices = [
         for (int idx = 0; idx < _targets.length; idx++)
-          if (_targets[idx].resultBytes != null) idx,
+          if (_targets[idx].hasResult) idx,
       ];
       final int initialPos = doneIndices.indexOf(index);
       if (doneIndices.isEmpty || initialPos < 0) return;
@@ -2737,6 +3043,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           targets: _targets,
           doneIndices: doneIndices,
           initialPos: initialPos,
+          onReadBytes: _resolveBatchItemBytes,
           onDownload: (it, origIdx) => _downloadSingleImage(it, origIdx),
           onShare: (it, origIdx) => _shareBatchItem(it, origIdx),
         ),
@@ -3577,7 +3884,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              '2. Danh sách ảnh (${_targets.length}/20)',
+                              '2. Danh sách ảnh (${_targetCountLabel()})',
                               style:
                                   const TextStyle(fontWeight: FontWeight.w600),
                             ),
@@ -3615,7 +3922,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                           icon: const Icon(Icons.delete_sweep_outlined,
                               color: Colors.white54, size: 20),
                         ),
-                      if (_targets.isNotEmpty && _targets.length < 20)
+                      if (_targets.isNotEmpty &&
+                          (_maxBatchLimit <= 0 ||
+                              _targets.length < _maxBatchLimit))
                         TextButton.icon(
                           onPressed: _isRunning
                               ? null
@@ -3658,6 +3967,16 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                             itemCount: _targets.length,
                             itemBuilder: (context, index) {
                               final item = _targets[index];
+                              final String? savedUri = item.savedUri;
+                              Uint8List? displayBytes = item.resultBytes;
+                              if (displayBytes == null &&
+                                  savedUri != null &&
+                                  savedUri.isNotEmpty) {
+                                displayBytes = _thumbCache[savedUri];
+                                if (displayBytes == null) {
+                                  unawaited(_ensureThumbnail(savedUri));
+                                }
+                              }
                               return GestureDetector(
                                 onTap: () => _showItemDialog(item, index),
                                 child: ClipRRect(
@@ -3665,20 +3984,22 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                                   child: Stack(
                                     fit: StackFit.expand,
                                     children: [
-                                      item.resultBytes != null
-                                          ? Image.memory(item.resultBytes!,
-                                              fit: BoxFit.cover)
+                                      displayBytes != null
+                                          ? Image.memory(displayBytes,
+                                              fit: BoxFit.cover,
+                                              cacheWidth: 256)
                                           : Image.file(item.file,
-                                              fit: BoxFit.cover),
+                                              fit: BoxFit.cover,
+                                              cacheWidth: 256),
                                       if (item.status != ItemStatus.done ||
-                                          item.resultBytes == null)
+                                          !item.hasResult)
                                         Container(
                                           color: Colors.black38,
                                           child: Center(
                                               child: _statusIcon(item.status)),
                                         ),
                                       if (item.status == ItemStatus.done &&
-                                          item.resultBytes != null) ...[
+                                          item.hasResult) ...[
                                         Positioned(
                                           top: 4,
                                           left: 4,
@@ -3991,6 +4312,7 @@ class _AccountBottomSheet extends StatefulWidget {
   final List<SavedAccountInfo> initialSavedAccounts;
   final bool autoUseCredits;
   final bool autoDailyCheckIn;
+  final bool autoSwitchAccount;
   final bool isBatchRunning;
   final Future<_AccountSyncResult> Function({bool verifyWithServer})
       onRefreshAccount;
@@ -4006,12 +4328,14 @@ class _AccountBottomSheet extends StatefulWidget {
   final VoidCallback onOpenWeb;
   final ValueChanged<bool> onToggleAutoCredits;
   final ValueChanged<bool> onToggleAutoDailyCheckIn;
+  final ValueChanged<bool> onToggleAutoSwitchAccount;
 
   const _AccountBottomSheet({
     required this.initialAccount,
     required this.initialSavedAccounts,
     required this.autoUseCredits,
     required this.autoDailyCheckIn,
+    required this.autoSwitchAccount,
     required this.isBatchRunning,
     required this.onRefreshAccount,
     required this.onCheckAllCredits,
@@ -4025,6 +4349,7 @@ class _AccountBottomSheet extends StatefulWidget {
     required this.onOpenWeb,
     required this.onToggleAutoCredits,
     required this.onToggleAutoDailyCheckIn,
+    required this.onToggleAutoSwitchAccount,
   });
 
   @override
@@ -4046,6 +4371,7 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
   late List<SavedAccountInfo> _savedAccounts;
   late bool _autoUseCredits;
   late bool _autoDailyCheckIn;
+  late bool _autoSwitchAccount;
   String? _errorText;
 
   @override
@@ -4055,6 +4381,7 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
     _savedAccounts = List<SavedAccountInfo>.from(widget.initialSavedAccounts);
     _autoUseCredits = widget.autoUseCredits;
     _autoDailyCheckIn = widget.autoDailyCheckIn;
+    _autoSwitchAccount = widget.autoSwitchAccount;
     _refresh(verifyWithServer: true);
   }
 
@@ -4852,6 +5179,23 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
                     widget.onToggleAutoDailyCheckIn(val);
                   },
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    'Tự động chuyển tài khoản khác khi hết credits',
+                    style: TextStyle(fontSize: 14),
+                  ),
+                  subtitle: const Text(
+                    'Tự tìm tài khoản đã lưu còn điểm để chạy tiếp batch',
+                    style: TextStyle(color: Colors.white54, fontSize: 12),
+                  ),
+                  activeColor: const Color(0xFF6C5CE7),
+                  value: _autoSwitchAccount,
+                  onChanged: (val) {
+                    setState(() => _autoSwitchAccount = val);
+                    widget.onToggleAutoSwitchAccount(val);
+                  },
+                ),
                 if (_errorText != null) ...[
                   const SizedBox(height: 6),
                   Text(
@@ -5163,6 +5507,7 @@ class _ResultPreviewDialog extends StatefulWidget {
   final List<BatchItem> targets;
   final List<int> doneIndices;
   final int initialPos;
+  final Future<Uint8List?> Function(BatchItem item) onReadBytes;
   final Future<void> Function(BatchItem item, int origIndex) onDownload;
   final Future<void> Function(BatchItem item, int origIndex) onShare;
 
@@ -5170,6 +5515,7 @@ class _ResultPreviewDialog extends StatefulWidget {
     required this.targets,
     required this.doneIndices,
     required this.initialPos,
+    required this.onReadBytes,
     required this.onDownload,
     required this.onShare,
   });
@@ -5184,18 +5530,60 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
   bool _compareMode = false;
   bool _downloading = false;
   bool _sharing = false;
+  final Map<int, Uint8List?> _bytesCache = {};
+  final Set<int> _loadingOrigIndices = {};
 
   @override
   void initState() {
     super.initState();
     _currentPos = widget.initialPos.clamp(0, widget.doneIndices.length - 1);
     _pageController = PageController(initialPage: _currentPos);
+    _ensureLoaded(_currentPos);
   }
 
   @override
   void dispose() {
     _pageController.dispose();
     super.dispose();
+  }
+
+  void _ensureLoaded(int centerPos) {
+    final Set<int> keepOrigIndices = {};
+    for (int d = -2; d <= 2; d++) {
+      final pos = centerPos + d;
+      if (pos >= 0 && pos < widget.doneIndices.length) {
+        keepOrigIndices.add(widget.doneIndices[pos]);
+      }
+    }
+    _bytesCache.removeWhere((origIdx, _) => !keepOrigIndices.contains(origIdx));
+    for (final pos in [centerPos, centerPos - 1, centerPos + 1]) {
+      if (pos >= 0 && pos < widget.doneIndices.length) {
+        _loadOrigIndex(widget.doneIndices[pos]);
+      }
+    }
+  }
+
+  Future<void> _loadOrigIndex(int origIdx) async {
+    if (_bytesCache.containsKey(origIdx) ||
+        _loadingOrigIndices.contains(origIdx)) {
+      return;
+    }
+    final item = widget.targets[origIdx];
+    if (item.resultBytes != null && item.resultBytes!.isNotEmpty) {
+      _bytesCache[origIdx] = item.resultBytes;
+      return;
+    }
+    _loadingOrigIndices.add(origIdx);
+    try {
+      final bytes = await widget.onReadBytes(item);
+      if (mounted) {
+        setState(() {
+          _bytesCache[origIdx] = bytes;
+        });
+      }
+    } finally {
+      _loadingOrigIndices.remove(origIdx);
+    }
   }
 
   void _goToPage(int pos) {
@@ -5316,11 +5704,27 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
               physics: _compareMode
                   ? const NeverScrollableScrollPhysics()
                   : const BouncingScrollPhysics(),
-              onPageChanged: (pos) => setState(() => _currentPos = pos),
+              onPageChanged: (pos) {
+                setState(() => _currentPos = pos);
+                _ensureLoaded(pos);
+              },
               itemBuilder: (context, pos) {
                 final int origIdx = widget.doneIndices[pos];
                 final BatchItem pageItem = widget.targets[origIdx];
-                final Uint8List bytes = pageItem.resultBytes!;
+                final Uint8List? bytes =
+                    pageItem.resultBytes ?? _bytesCache[origIdx];
+                if (bytes == null) {
+                  if (!_bytesCache.containsKey(origIdx)) {
+                    unawaited(_loadOrigIndex(origIdx));
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  return const Center(
+                    child: Text(
+                      'Không thể tải ảnh từ bộ nhớ',
+                      style: TextStyle(color: Colors.white54),
+                    ),
+                  );
+                }
                 return _compareMode
                     ? _BeforeAfterCompareView(
                         originalFile: pageItem.file,
@@ -5762,6 +6166,7 @@ class _PresetNameDialogState extends State<_PresetNameDialog> {
 
 class _BatchSettingsBottomSheet extends StatefulWidget {
   final String albumName;
+  final int maxBatchLimit;
   final bool autoRetry;
   final bool keepScreenOn;
   final bool notifyOnDone;
@@ -5769,6 +6174,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final String customFolderName;
   final String Function(String raw) sanitizeFolder;
   final void Function({
+    required int maxBatchLimit,
     required bool autoRetry,
     required bool keepScreenOn,
     required bool notifyOnDone,
@@ -5778,6 +6184,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
 
   const _BatchSettingsBottomSheet({
     required this.albumName,
+    required this.maxBatchLimit,
     required this.autoRetry,
     required this.keepScreenOn,
     required this.notifyOnDone,
@@ -5793,6 +6200,9 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
 }
 
 class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
+  static const List<int> _limitOptions = [20, 50, 100, 200, 0];
+
+  late int _maxBatchLimit;
   late bool _autoRetry;
   late bool _keepScreenOn;
   late bool _notifyOnDone;
@@ -5802,6 +6212,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   @override
   void initState() {
     super.initState();
+    _maxBatchLimit = widget.maxBatchLimit;
     _autoRetry = widget.autoRetry;
     _keepScreenOn = widget.keepScreenOn;
     _notifyOnDone = widget.notifyOnDone;
@@ -5817,6 +6228,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
 
   void _emit() {
     widget.onChanged(
+      maxBatchLimit: _maxBatchLimit,
       autoRetry: _autoRetry,
       keepScreenOn: _keepScreenOn,
       notifyOnDone: _notifyOnDone,
@@ -5869,7 +6281,29 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                 'Cài đặt chạy batch & thư mục lưu',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
+              const SizedBox(height: 12),
+              const Text(
+                'Số ảnh tối đa mỗi đợt',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
               const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: _limitOptions.map((opt) {
+                  final label = opt == 0 ? 'Không giới hạn' : '$opt ảnh';
+                  return ChoiceChip(
+                    label: Text(label),
+                    selected: _maxBatchLimit == opt,
+                    onSelected: (_) {
+                      setState(() => _maxBatchLimit = opt);
+                      _emit();
+                    },
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 8),
+              const Divider(color: Colors.white12),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text(

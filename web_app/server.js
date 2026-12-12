@@ -1,0 +1,1716 @@
+const express = require('express');
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
+const fsp = fs.promises;
+
+const PORT = Number(process.env.PORT || 3456);
+const TARGET_URL = 'https://aifaceswap.io/';
+const ALBUM_NAME = 'AIFaceSwap_Auto';
+const MOBILE_UA =
+  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+const ROOT_DIR = __dirname;
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const PRESET_DIR = path.join(DATA_DIR, 'face_presets');
+const OUTPUT_DIR = path.join(ROOT_DIR, 'output', ALBUM_NAME);
+const PREFS_FILE = path.join(DATA_DIR, 'prefs.json');
+const PRESETS_FILE = path.join(PRESET_DIR, 'presets.json');
+const BROWSER_PROFILE_DIR = path.join(DATA_DIR, 'browser_profile');
+
+for (const dir of [DATA_DIR, UPLOAD_DIR, PRESET_DIR, OUTPUT_DIR]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+// ---------------------------------------------------------------------------
+// App State & Persistence
+// ---------------------------------------------------------------------------
+const defaultPrefs = {
+  maxBatchLimit: 100, // 0 = không giới hạn
+  autoRetry: true,
+  notifyOnDone: true,
+  folderMode: 'defaultRoot', // defaultRoot | byDate | custom
+  customFolderName: '',
+  autoUseCredits: true,
+  autoDailyCheckIn: true,
+  autoSwitchAccount: true,
+  lastPresetId: '',
+};
+
+let prefs = { ...defaultPrefs };
+let facePresets = [];
+let sourceFace = null; // { path, name, presetId }
+let targets = []; // [{ id, path, name, status, savedRelPath, savedUrl, errorMessage }]
+let account = {
+  key: '',
+  loggedIn: false,
+  name: '',
+  email: '',
+  planName: 'free',
+  points: 0,
+  freePoints: 0,
+  claimedPoints: false,
+  claimedDays: 0,
+  canClaimPoints: 0,
+};
+let savedAccounts = [];
+
+let isRunning = false;
+let cancelRequested = false;
+let hitNeedLogin = false;
+let statusLog = 'Sẵn sàng';
+let runTotalCount = 0;
+let runProcessedCount = 0;
+let itemDurationMs = [];
+
+const sseClients = new Set();
+
+function loadLocalData() {
+  try {
+    if (fs.existsSync(PREFS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+      prefs = { ...defaultPrefs, ...raw };
+    }
+  } catch (_) {}
+
+  try {
+    if (fs.existsSync(PRESETS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(PRESETS_FILE, 'utf8'));
+      if (Array.isArray(raw)) {
+        facePresets = raw.filter((p) => p && p.id && p.path && fs.existsSync(p.path));
+      }
+    }
+  } catch (_) {}
+
+  if (prefs.lastPresetId) {
+    const found = facePresets.find((p) => p.id === prefs.lastPresetId);
+    if (found) {
+      sourceFace = { path: found.path, name: found.name, presetId: found.id };
+    }
+  }
+}
+
+async function savePrefs() {
+  await fsp.writeFile(PREFS_FILE, JSON.stringify(prefs, null, 2), 'utf8');
+}
+
+async function savePresetsFile() {
+  await fsp.writeFile(PRESETS_FILE, JSON.stringify(facePresets, null, 2), 'utf8');
+}
+
+function sanitizeFolderName(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^[._]+|[._]+$/g, '');
+}
+
+function effectiveSaveSubfolder() {
+  if (prefs.folderMode === 'byDate') {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  if (prefs.folderMode === 'custom') {
+    return sanitizeFolderName(prefs.customFolderName);
+  }
+  return '';
+}
+
+function effectiveSaveAlbumDisplay() {
+  const sub = effectiveSaveSubfolder();
+  return sub ? `${ALBUM_NAME}/${sub}` : ALBUM_NAME;
+}
+
+function detectImageFormat(buf) {
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  return { ext: 'jpg', mime: 'image/jpeg' };
+}
+
+function formatEta() {
+  if (runTotalCount <= 0) return '';
+  const remaining = Math.max(0, Math.min(runTotalCount, runTotalCount - runProcessedCount));
+  if (remaining === 0) return 'Sắp xong';
+  if (itemDurationMs.length === 0) return 'Đang ước tính thời gian...';
+  const avgMs =
+    itemDurationMs.reduce((a, b) => a + b, 0) / itemDurationMs.length;
+  const estSec = Math.max(1, Math.min(36000, Math.round((avgMs * remaining) / 1000)));
+  if (estSec < 60) return `Còn ~${estSec}s`;
+  const mins = Math.floor(estSec / 60);
+  const secs = estSec % 60;
+  return secs === 0 ? `Còn ~${mins}p` : `Còn ~${mins}p ${secs}s`;
+}
+
+function getPublicState() {
+  const completedCount = targets.filter((t) => t.status === 'done').length;
+  const errorCount = targets.filter((t) => t.status === 'error').length;
+  return {
+    prefs,
+    albumDisplay: effectiveSaveAlbumDisplay(),
+    sourceFace: sourceFace
+      ? {
+          name: sourceFace.name,
+          presetId: sourceFace.presetId || null,
+          url: `/api/file?p=${encodeURIComponent(sourceFace.path)}`,
+        }
+      : null,
+    facePresets: facePresets.map((p) => ({
+      id: p.id,
+      name: p.name,
+      url: `/api/file?p=${encodeURIComponent(p.path)}`,
+    })),
+    targets: targets.map((t) => ({
+      id: t.id,
+      name: t.name,
+      status: t.status,
+      originalUrl: `/api/file?p=${encodeURIComponent(t.path)}`,
+      savedUrl: t.savedUrl || null,
+      savedRelPath: t.savedRelPath || null,
+      errorMessage: t.errorMessage || null,
+    })),
+    account,
+    savedAccounts,
+    isRunning,
+    hitNeedLogin,
+    statusLog,
+    completedCount,
+    errorCount,
+    runTotalCount,
+    runProcessedCount,
+    eta: isRunning ? formatEta() : '',
+  };
+}
+
+function broadcastState() {
+  const payload = `data: ${JSON.stringify(getPublicState())}\n\n`;
+  for (const res of sseClients) {
+    try {
+      res.write(payload);
+    } catch (_) {
+      sseClients.delete(res);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Playwright Browser Engine (Mirrors Flutter InAppWebView automation)
+// ---------------------------------------------------------------------------
+let browserContext = null;
+let browserPage = null;
+let browserHeadless = true;
+
+async function ensureBrowser({ headless = true } = {}) {
+  let playwright;
+  try {
+    playwright = require('playwright');
+  } catch (e) {
+    throw new Error(
+      'Chưa cài đặt Playwright. Hãy chạy "npm install && npx playwright install chromium" trong thư mục web_app.'
+    );
+  }
+
+  if (browserContext && browserHeadless !== headless) {
+    await browserContext.close().catch(() => {});
+    browserContext = null;
+    browserPage = null;
+  }
+
+  if (!browserContext) {
+    browserHeadless = headless;
+    browserContext = await playwright.chromium.launchPersistentContext(
+      BROWSER_PROFILE_DIR,
+      {
+        headless,
+        userAgent: MOBILE_UA,
+        viewport: { width: 430, height: 900 },
+        args: ['--disable-blink-features=AutomationControlled'],
+      }
+    );
+    browserContext.on('close', () => {
+      browserContext = null;
+      browserPage = null;
+    });
+  }
+
+  if (!browserPage || browserPage.isClosed()) {
+    const pages = browserContext.pages();
+    browserPage = pages.length > 0 ? pages[0] : await browserContext.newPage();
+  }
+
+  return browserPage;
+}
+
+async function loadFreshPage() {
+  const page = await ensureBrowser({ headless: browserHeadless });
+  try {
+    await page.evaluate(() => {
+      Object.keys(localStorage).forEach((k) => {
+        if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
+      });
+    });
+  } catch (_) {}
+
+  await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.waitForTimeout(1200);
+}
+
+const ACCOUNT_JS_HELPERS = `
+  const SAVED_KEY = 'faceswap_auto_saved_accounts_v1';
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function getStore() {
+    return (window.useUserStore && window.pinia)
+      ? window.useUserStore(window.pinia)
+      : null;
+  }
+  function accountKey(user, token) {
+    const email = (user && user.email ? String(user.email) : '').trim().toLowerCase();
+    if (email) return 'email:' + email;
+    const uid = user && (user.id ?? user.uid ?? user.user_id);
+    if (uid !== undefined && uid !== null && String(uid).trim() !== '') {
+      return 'uid:' + String(uid).trim();
+    }
+    return 'tok:' + String(token || '').slice(0, 16);
+  }
+  function getClaimList(store) {
+    if (store && store.globalConfig && Array.isArray(store.globalConfig.claim_points_list)) {
+      return store.globalConfig.claim_points_list;
+    }
+    if (window.configData && Array.isArray(window.configData.claim_points_list)) {
+      return window.configData.claim_points_list;
+    }
+    try {
+      const cfg = window.CommonHistory ? window.CommonHistory.getItem('globalConfig') : null;
+      if (cfg && Array.isArray(cfg.claim_points_list)) return cfg.claim_points_list;
+    } catch (_) {}
+    return null;
+  }
+  function calcCanClaim(u, claimList) {
+    if (!u || typeof u !== 'object') return 0;
+    if (!u.email && !u.name && !u.id && !u.uid && !u.user_id) return 0;
+    const rawMax = u.max_free_points;
+    const maxFree = (rawMax !== undefined && rawMax !== null) ? (Number(rawMax) || 0) : 150;
+    const freePts = Number(u.free_points ?? 0) || 0;
+    const remaining = maxFree - freePts;
+    if (remaining <= 0) return 0;
+    let dayIdx = u.claimed_points
+      ? Number(u.claimed_days || 0)
+      : (Number(u.claimed_days || 0) + 1);
+    if (dayIdx < 1) dayIdx = 1;
+    if (dayIdx > 4) dayIdx = 5;
+    let dayReward = 15;
+    if (Array.isArray(claimList) && claimList.length >= dayIdx) {
+      dayReward = Number(claimList[dayIdx - 1] ?? 15) || 15;
+    }
+    return remaining > dayReward ? dayReward : remaining;
+  }
+  function loadSaved() {
+    try {
+      const raw = localStorage.getItem(SAVED_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (_) {
+      return [];
+    }
+  }
+  function writeSaved(list) {
+    try {
+      localStorage.setItem(SAVED_KEY, JSON.stringify(list));
+    } catch (_) {}
+  }
+  function upsertSaved(list, user, token, claimList, expired) {
+    if (!token) return list;
+    const key = accountKey(user, token);
+    const prevIdx = list.findIndex((a) => a && (a.key === key || (a.token && a.token === token)));
+    const prev = prevIdx >= 0 ? list[prevIdx] : {};
+    const entry = {
+      key,
+      token,
+      name: String((user && user.name) || prev.name || ''),
+      email: String((user && user.email) || prev.email || ''),
+      planName: String((user && user.plan_name) || prev.planName || 'free') || 'free',
+      points: Number((user && user.points) ?? prev.points ?? 0) || 0,
+      freePoints: Number((user && user.free_points) ?? prev.freePoints ?? 0) || 0,
+      claimedPoints: Boolean(user && user.claimed_points !== undefined ? user.claimed_points : prev.claimedPoints),
+      claimedDays: Number((user && user.claimed_days) ?? prev.claimedDays ?? 0) || 0,
+      canClaimPoints: user ? calcCanClaim(user, claimList) : (Number(prev.canClaimPoints || 0) || 0),
+      expired: Boolean(expired),
+      updatedAt: Date.now()
+    };
+    const next = list.filter((_, idx) => idx !== prevIdx);
+    next.unshift(entry);
+    return next;
+  }
+  async function fetchVerifyToken(token) {
+    try {
+      const resp = await fetch('/api/account/verify_token', {
+        method: 'GET',
+        headers: {
+          'Authorization': 'Bearer ' + token,
+          'Accept': 'application/json'
+        }
+      });
+      let json = null;
+      try { json = await resp.json(); } catch (_) {}
+      return { ok: resp.ok, status: resp.status, json };
+    } catch (e) {
+      return { ok: false, status: 0, error: String(e) };
+    }
+  }
+  function buildSyncResult(store, token, user, list, claimList) {
+    const activeKey = token ? accountKey(user, token) : '';
+    const active = {
+      key: activeKey,
+      loggedIn: Boolean(token),
+      name: String((user && user.name) || ''),
+      email: String((user && user.email) || ''),
+      planName: String((user && user.plan_name) || 'free') || 'free',
+      points: Number((user && user.points) || 0) || 0,
+      freePoints: Number((user && user.free_points) || 0) || 0,
+      claimedPoints: Boolean(user && user.claimed_points),
+      claimedDays: Number((user && user.claimed_days) || 0) || 0,
+      canClaimPoints: store ? (Number(store.canClaimPoints || 0) || calcCanClaim(user, claimList)) : calcCanClaim(user, claimList)
+    };
+    const saved = list.map((acc) => ({
+      key: String(acc.key || ''),
+      name: String(acc.name || ''),
+      email: String(acc.email || ''),
+      planName: String(acc.planName || 'free') || 'free',
+      points: Number(acc.points || 0) || 0,
+      freePoints: Number(acc.freePoints || 0) || 0,
+      claimedPoints: Boolean(acc.claimedPoints),
+      claimedDays: Number(acc.claimedDays || 0) || 0,
+      canClaimPoints: Number(acc.canClaimPoints || 0) || 0,
+      isActive: Boolean(token && (acc.key === activeKey || (acc.token && acc.token === token))),
+      expired: Boolean(acc.expired)
+    }));
+    return { active, saved };
+  }
+`;
+
+function applySyncPayload(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  if (payload.active && typeof payload.active === 'object') {
+    account = {
+      key: String(payload.active.key || ''),
+      loggedIn: Boolean(payload.active.loggedIn),
+      name: String(payload.active.name || ''),
+      email: String(payload.active.email || ''),
+      planName: String(payload.active.planName || 'free'),
+      points: Number(payload.active.points || 0),
+      freePoints: Number(payload.active.freePoints || 0),
+      claimedPoints: Boolean(payload.active.claimedPoints),
+      claimedDays: Number(payload.active.claimedDays || 0),
+      canClaimPoints: Number(payload.active.canClaimPoints || 0),
+    };
+    if (account.loggedIn) hitNeedLogin = false;
+  }
+  if (Array.isArray(payload.saved)) {
+    savedAccounts = payload.saved.map((a) => ({
+      key: String(a.key || ''),
+      name: String(a.name || ''),
+      email: String(a.email || ''),
+      planName: String(a.planName || 'free'),
+      points: Number(a.points || 0),
+      freePoints: Number(a.freePoints || 0),
+      claimedPoints: Boolean(a.claimedPoints),
+      claimedDays: Number(a.claimedDays || 0),
+      canClaimPoints: Number(a.canClaimPoints || 0),
+      isActive: Boolean(a.isActive),
+      expired: Boolean(a.expired),
+    }));
+  }
+  broadcastState();
+}
+
+async function ensureOnTargetOrigin() {
+  const page = await ensureBrowser({ headless: browserHeadless });
+  const url = page.url();
+  if (!url || !url.includes('aifaceswap.io')) {
+    await loadFreshPage();
+  }
+  return page;
+}
+
+async function refreshAccountState({ verifyWithServer = false } = {}) {
+  const page = await ensureOnTargetOrigin();
+  const payload = await page.evaluate(
+    new Function(
+      'verifyWithServer',
+      `return (async () => {
+        ${ACCOUNT_JS_HELPERS}
+        for (let k = 0; k < 20; k++) {
+          if (getStore() || window.CommonHistory) break;
+          await sleep(250);
+        }
+        const store = getStore();
+        let token = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
+        let user = (store && store.user) || (window.CommonHistory && window.CommonHistory.getItem('user')) || null;
+        const claimList = getClaimList(store);
+        let list = loadSaved();
+        if (verifyWithServer && token) {
+          const r = await fetchVerifyToken(token);
+          if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+            user = r.json.data;
+            if (!user.api_token) user.api_token = token;
+            if (store && typeof store.onSignIn === 'function') {
+              store.onSignIn(r.json, 'verify_token');
+            } else if (window.CommonHistory) {
+              window.CommonHistory.setItem('user', user);
+            }
+            list = upsertSaved(list, user, token, claimList, false);
+            writeSaved(list);
+          } else if (r.status === 401) {
+            list = upsertSaved(list, user, token, claimList, true);
+            writeSaved(list);
+          }
+        } else if (token) {
+          list = upsertSaved(list, user, token, claimList, false);
+          writeSaved(list);
+        }
+        return buildSyncResult(store, token, user, list, claimList);
+      })();`
+    ),
+    verifyWithServer
+  );
+  applySyncPayload(payload);
+  return payload;
+}
+
+async function checkAllSavedAccountsCredits() {
+  const page = await ensureOnTargetOrigin();
+  const payload = await page.evaluate(
+    new Function(
+      `return (async () => {
+        ${ACCOUNT_JS_HELPERS}
+        for (let k = 0; k < 20; k++) {
+          if (getStore() || window.CommonHistory) break;
+          await sleep(250);
+        }
+        const store = getStore();
+        const activeToken = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
+        let activeUser = (store && store.user) || (window.CommonHistory && window.CommonHistory.getItem('user')) || null;
+        const claimList = getClaimList(store);
+        let list = loadSaved();
+        if (activeToken) {
+          list = upsertSaved(list, activeUser, activeToken, claimList, false);
+        }
+        for (let i = 0; i < list.length; i++) {
+          const acc = list[i];
+          if (!acc || !acc.token) continue;
+          const r = await fetchVerifyToken(acc.token);
+          if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+            const d = r.json.data;
+            acc.name = String(d.name || acc.name || '');
+            acc.email = String(d.email || acc.email || '');
+            acc.planName = String(d.plan_name || acc.planName || 'free') || 'free';
+            acc.points = Number(d.points ?? 0) || 0;
+            acc.freePoints = Number(d.free_points ?? 0) || 0;
+            acc.claimedPoints = Boolean(d.claimed_points);
+            acc.claimedDays = Number(d.claimed_days ?? 0) || 0;
+            acc.canClaimPoints = calcCanClaim(d, claimList);
+            acc.expired = false;
+            acc.updatedAt = Date.now();
+            if (activeToken && acc.token === activeToken) {
+              activeUser = d;
+              if (store && store.user) Object.assign(store.user, d);
+              if (window.CommonHistory) window.CommonHistory.setItem('user', d);
+            }
+          } else if (r.status === 401) {
+            acc.expired = true;
+            acc.updatedAt = Date.now();
+          }
+        }
+        writeSaved(list);
+        return buildSyncResult(store, activeToken, activeUser, list, claimList);
+      })();`
+    )
+  );
+  applySyncPayload(payload);
+  return payload;
+}
+
+async function switchSavedAccount(targetKey, { allowWhileRunning = false } = {}) {
+  if (isRunning && !allowWhileRunning) {
+    return {
+      ok: false,
+      message: 'Hãy dừng tiến trình tạo ảnh trước khi chuyển tài khoản.',
+    };
+  }
+  const page = await ensureOnTargetOrigin();
+  const res = await page.evaluate(
+    new Function(
+      'targetKey',
+      `return (async () => {
+        ${ACCOUNT_JS_HELPERS}
+        for (let k = 0; k < 20; k++) {
+          if (getStore() && window.CommonHistory) break;
+          await sleep(250);
+        }
+        const store = getStore();
+        let list = loadSaved();
+        const idx = list.findIndex((a) => a.key === targetKey);
+        if (idx < 0 || !list[idx].token) {
+          return { ok: false, message: 'Không tìm thấy phiên tài khoản đã lưu.' };
+        }
+        const acc = list[idx];
+        const r = await fetchVerifyToken(acc.token);
+        if (r.status === 401) {
+          acc.expired = true;
+          acc.updatedAt = Date.now();
+          writeSaved(list);
+          return { ok: false, expired: true, message: 'Phiên tài khoản đã hết hạn, vui lòng đăng nhập lại.' };
+        }
+        if (r.status === 0) {
+          return { ok: false, message: 'Không thể kết nối máy chủ để xác thực tài khoản.' };
+        }
+        if (!r.ok || !r.json || r.json.code != 200 || !r.json.data) {
+          return { ok: false, message: (r.json && r.json.message) ? String(r.json.message) : 'Không thể chuyển tài khoản lúc này.' };
+        }
+        const d = r.json.data;
+        if (!d.api_token) d.api_token = acc.token;
+        if (store && typeof store.onSignIn === 'function') {
+          store.onSignIn(r.json, 'verify_token');
+        } else if (window.CommonHistory) {
+          window.CommonHistory.setItem('id_token', d.api_token);
+          window.CommonHistory.setItem('user', d);
+        }
+        const claimList = getClaimList(store);
+        list = upsertSaved(list, d, d.api_token, claimList, false);
+        writeSaved(list);
+        return {
+          ok: true,
+          message: 'Đã chuyển sang tài khoản ' + String(d.name || d.email || 'tài khoản'),
+          sync: buildSyncResult(getStore(), d.api_token, d, list, claimList)
+        };
+      })();`
+    ),
+    targetKey
+  );
+  if (res && res.ok && res.sync) {
+    applySyncPayload(res.sync);
+  }
+  return res || { ok: false, message: 'Không thể chuyển tài khoản lúc này.' };
+}
+
+async function claimDailyCredits() {
+  const page = await ensureOnTargetOrigin();
+  const res = await page.evaluate(async () => {
+    if (!window.MYGLOBAL || !window.MYGLOBAL.verify_axios) {
+      return { ok: false, message: 'Trang web chưa sẵn sàng, hãy thử lại.' };
+    }
+    try {
+      const r = await window.MYGLOBAL.verify_axios({
+        url: '/api/profile/claim_points',
+        method: 'post',
+      });
+      if (r && r.code == 200) {
+        const store =
+          window.useUserStore && window.pinia
+            ? window.useUserStore(window.pinia)
+            : null;
+        if (store && store.user) {
+          store.user.claimed_points = true;
+          store.user.claimed_days = Number(store.user.claimed_days || 0) + 1;
+          const add = Number(store.canClaimPoints || 0);
+          if (add > 0) {
+            store.user.free_points = Number(store.user.free_points || 0) + add;
+          }
+          if (window.CommonHistory) {
+            window.CommonHistory.setItem('user', store.user);
+          }
+        }
+        return { ok: true, message: 'Đã nhận điểm thưởng miễn phí hôm nay!' };
+      }
+      return {
+        ok: false,
+        message: (r && r.message) ? String(r.message) : 'Không thể nhận điểm lúc này',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: (err && err.message) ? String(err.message) : 'Không thể nhận điểm lúc này',
+      };
+    }
+  });
+  if (res && res.ok) {
+    await refreshAccountState({ verifyWithServer: true });
+  }
+  return res || { ok: false, message: 'Không thể nhận điểm lúc này' };
+}
+
+async function loginWithEmail(email, password) {
+  const page = await ensureOnTargetOrigin();
+  const res = await page.evaluate(
+    new Function(
+      'email',
+      'password',
+      `return (async () => {
+        ${ACCOUNT_JS_HELPERS}
+        for (let k = 0; k < 20; k++) {
+          if (window.MYGLOBAL && window.MYGLOBAL.verify_axios) break;
+          await sleep(250);
+        }
+        if (!window.MYGLOBAL || !window.MYGLOBAL.verify_axios) {
+          return { ok: false, message: 'Trang web chưa sẵn sàng, hãy thử lại.' };
+        }
+        try {
+          const r = await window.MYGLOBAL.verify_axios({
+            url: '/api/account/login',
+            method: 'post',
+            data: { email, password }
+          });
+          if (r && r.code == 200 && r.data) {
+            const store = getStore();
+            if (store && typeof store.onSignIn === 'function') {
+              store.onSignIn(r, 'email');
+            } else if (window.CommonHistory && r.data.api_token) {
+              window.CommonHistory.setItem('id_token', r.data.api_token);
+              window.CommonHistory.setItem('user', r.data);
+            }
+            const token = r.data.api_token || (store && store.id_token) || '';
+            const claimList = getClaimList(store);
+            let list = loadSaved();
+            if (token) {
+              list = upsertSaved(list, r.data, token, claimList, false);
+              writeSaved(list);
+            }
+            return {
+              ok: true,
+              message: 'Đăng nhập thành công!',
+              sync: buildSyncResult(getStore(), token, r.data, list, claimList)
+            };
+          }
+          return { ok: false, message: (r && r.message) ? String(r.message) : 'Sai email hoặc mật khẩu' };
+        } catch (err) {
+          return { ok: false, message: (err && err.message) ? String(err.message) : 'Lỗi đăng nhập' };
+        }
+      })();`
+    ),
+    email,
+    password
+  );
+  if (res && res.ok && res.sync) {
+    applySyncPayload(res.sync);
+  }
+  return res || { ok: false, message: 'Lỗi đăng nhập' };
+}
+
+async function logoutAccount() {
+  const page = await ensureOnTargetOrigin();
+  await page.evaluate(() => {
+    try {
+      if (window.useUserStore && window.pinia) {
+        const store = window.useUserStore(window.pinia);
+        if (store && typeof store.onSignOut === 'function') store.onSignOut();
+      }
+      if (window.CommonHistory) {
+        window.CommonHistory.removeItem('id_token');
+        window.CommonHistory.removeItem('user');
+      }
+    } catch (_) {}
+  });
+  await refreshAccountState({ verifyWithServer: false });
+}
+
+async function removeSavedAccount(targetKey) {
+  const page = await ensureOnTargetOrigin();
+  const payload = await page.evaluate(
+    new Function(
+      'targetKey',
+      `return (async () => {
+        ${ACCOUNT_JS_HELPERS}
+        const store = getStore();
+        const token = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
+        const user = (store && store.user) || (window.CommonHistory && window.CommonHistory.getItem('user')) || null;
+        const claimList = getClaimList(store);
+        const list = loadSaved().filter((a) => a.key !== targetKey);
+        writeSaved(list);
+        return buildSyncResult(store, token, user, list, claimList);
+      })();`
+    ),
+    targetKey
+  );
+  applySyncPayload(payload);
+  return payload;
+}
+
+async function tryAutoSwitchAccountForBatch(exhaustedKeys, stateRef) {
+  if (!prefs.autoSwitchAccount || savedAccounts.length === 0) return false;
+  if (account.key) exhaustedKeys.add(account.key);
+
+  if (!stateRef.checkedAllOnce) {
+    stateRef.checkedAllOnce = true;
+    statusLog = 'Đang kiểm tra credits các tài khoản đã lưu...';
+    broadcastState();
+    await checkAllSavedAccountsCredits();
+    if (cancelRequested) return false;
+  }
+
+  const candidates = savedAccounts
+    .filter((a) => a.key && !a.expired && !exhaustedKeys.has(a.key))
+    .sort((a, b) => {
+      const scoreA =
+        a.points +
+        a.freePoints +
+        (!a.claimedPoints && a.canClaimPoints > 0 ? a.canClaimPoints : 0);
+      const scoreB =
+        b.points +
+        b.freePoints +
+        (!b.claimedPoints && b.canClaimPoints > 0 ? b.canClaimPoints : 0);
+      return scoreB - scoreA;
+    });
+
+  for (const cand of candidates) {
+    if (cancelRequested) return false;
+    const potential =
+      cand.points +
+      cand.freePoints +
+      (!cand.claimedPoints && cand.canClaimPoints > 0 ? cand.canClaimPoints : 0);
+    if (potential <= 0) {
+      exhaustedKeys.add(cand.key);
+      continue;
+    }
+
+    statusLog = `Tài khoản hiện tại hết lượt — đang chuyển sang ${cand.name || cand.email}...`;
+    broadcastState();
+
+    const sw = await switchSavedAccount(cand.key, { allowWhileRunning: true });
+    if (cancelRequested) return false;
+    if (!sw.ok) {
+      exhaustedKeys.add(cand.key);
+      continue;
+    }
+
+    if (prefs.autoDailyCheckIn && !account.claimedPoints && account.canClaimPoints > 0) {
+      await claimDailyCredits();
+      if (cancelRequested) return false;
+    }
+
+    const total = account.points + account.freePoints;
+    if (total > 0) {
+      statusLog = `Đã chuyển sang ${account.name || account.email} (${total} credits) — chạy tiếp...`;
+      broadcastState();
+      return true;
+    }
+
+    exhaustedKeys.add(cand.key);
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Swap Injection, Polling & Pipelined Batch Automation
+// ---------------------------------------------------------------------------
+async function injectAndStartSwap(page, { targetPath, sourcePath, forceUploadSource }) {
+  // Wait for inputs
+  for (let k = 0; k < 30; k++) {
+    const ready = await page.evaluate(() => {
+      const t = document.querySelector('#sourceImage input[type="file"]');
+      const f = document.querySelector('#faceImage input[type="file"]');
+      if (t && f) return true;
+      return document.querySelectorAll('#faceswap input[type="file"]').length >= 2;
+    });
+    if (ready) break;
+    await page.waitForTimeout(500);
+  }
+
+  const prevUrl = await page.evaluate(() => {
+    const isVisible = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      return st.display !== 'none' && st.visibility !== 'hidden';
+    };
+    const oldSwalBtn = document.querySelector('.swal2-container .swal2-confirm');
+    if (oldSwalBtn && isVisible(oldSwalBtn)) oldSwalBtn.click();
+
+    const wrapper = document.querySelector('.result-wrapper');
+    if (!isVisible(wrapper)) return '';
+    const link = wrapper.querySelector('a[href*="imgurl="]');
+    if (link) {
+      try {
+        const u = new URL(link.href);
+        const imgUrl = u.searchParams.get('imgurl');
+        if (imgUrl && imgUrl.startsWith('http')) return imgUrl;
+      } catch (_) {}
+    }
+    const imgs = wrapper.querySelectorAll('.el-image img');
+    for (const img of imgs) {
+      const elImg = img.closest('.el-image');
+      if (elImg && !isVisible(elImg)) continue;
+      const src = img.src || '';
+      if (src.startsWith('http') && !src.includes('face_b0736509')) return src;
+    }
+    return '';
+  });
+
+  // Clear old target image if present
+  await page.evaluate(() => {
+    const btn = document.querySelector('#sourceImage .badge-danger');
+    if (btn) btn.click();
+  });
+  await page.waitForTimeout(250);
+
+  const targetInput =
+    (await page.$('#sourceImage input[type="file"]')) ||
+    (await page.$$('#faceswap input[type="file"]'))[0];
+  const faceInput =
+    (await page.$('#faceImage input[type="file"]')) ||
+    (await page.$$('#faceswap input[type="file"]'))[1];
+
+  if (!targetInput || !faceInput) {
+    return { ok: false, code: 'NO_INPUTS', message: 'Không tìm thấy ô chọn ảnh trên trang web' };
+  }
+
+  await targetInput.setInputFiles(targetPath);
+
+  let targetReady = false;
+  for (let k = 0; k < 32; k++) {
+    if (await page.$('#source-Image')) {
+      targetReady = true;
+      break;
+    }
+    await page.waitForTimeout(250);
+  }
+  if (!targetReady) {
+    return { ok: false, code: 'TARGET_PREVIEW_TIMEOUT', message: 'Web không nhận ảnh mục tiêu' };
+  }
+
+  const faceExists = Boolean(await page.$('#face-Image'));
+  if (forceUploadSource || !faceExists) {
+    await page.evaluate(() => {
+      const btn = document.querySelector('#faceImage .badge-danger');
+      if (btn) btn.click();
+    });
+    await page.waitForTimeout(250);
+    await faceInput.setInputFiles(sourcePath);
+
+    let faceReady = false;
+    for (let k = 0; k < 32; k++) {
+      if (await page.$('#face-Image')) {
+        faceReady = true;
+        break;
+      }
+      await page.waitForTimeout(250);
+    }
+    if (!faceReady) {
+      return { ok: false, code: 'FACE_PREVIEW_TIMEOUT', message: 'Web không nhận ảnh khuôn mặt gốc' };
+    }
+  }
+
+  // Check safe notice checkboxes & click Start
+  const clickRes = await page.evaluate(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (let k = 0; k < 10; k++) {
+      const boxes = document.querySelectorAll('#tooltip-container input.safe-notice-checkbox');
+      if (boxes.length > 0) {
+        if (!boxes[0].checked) {
+          boxes[0].click();
+          await sleep(150);
+        }
+        if (boxes.length > 1 && !boxes[1].checked) {
+          boxes[1].click();
+          await sleep(150);
+        }
+        break;
+      }
+      await sleep(200);
+    }
+
+    const findStartBtn = () => {
+      const root = document.getElementById('faceswap') || document;
+      const primaryBtns = Array.from(root.querySelectorAll('button.el-button--primary'));
+      const swapBtn = primaryBtns.find((b) => (b.innerText || '').toLowerCase().includes('swap'));
+      if (swapBtn) return swapBtn;
+      const allBtns = Array.from(root.querySelectorAll('button'));
+      return (
+        allBtns.find((b) => {
+          const t = (b.innerText || '').toLowerCase();
+          return t.includes('start face swapping') || t.includes('swap') || t.includes('generate');
+        }) || null
+      );
+    };
+
+    let startBtn = null;
+    for (let k = 0; k < 20; k++) {
+      startBtn = findStartBtn();
+      if (startBtn && !startBtn.disabled && !startBtn.classList.contains('is-disabled')) {
+        break;
+      }
+      await sleep(250);
+    }
+    if (!startBtn) {
+      return { ok: false, code: 'NO_BUTTON', message: 'Không tìm thấy nút Start face swapping' };
+    }
+    if (startBtn.disabled || startBtn.classList.contains('is-disabled')) {
+      return { ok: false, code: 'BUTTON_DISABLED', message: 'Nút Start đang bị khóa' };
+    }
+    startBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
+    await sleep(150);
+    startBtn.click();
+    return { ok: true };
+  });
+
+  if (!clickRes.ok) return clickRes;
+  return { ok: true, prevUrl };
+}
+
+async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
+  return page.evaluate(
+    ({ prevUrl, autoConfirmCredits }) => {
+      function isVisible(el) {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        return st.display !== 'none' && st.visibility !== 'hidden';
+      }
+
+      const priceModal = document.getElementById('price-modal');
+      if (priceModal && priceModal.classList.contains('show') && isVisible(priceModal)) {
+        return { status: 'OUT_OF_CREDITS', message: 'Tài khoản đã hết credits.' };
+      }
+      const loginModal = document.getElementById('login-modal');
+      if (loginModal && loginModal.classList.contains('show') && isVisible(loginModal)) {
+        return { status: 'NEED_LOGIN', message: 'Cần đăng nhập tài khoản để tiếp tục.' };
+      }
+
+      const swalPopup = document.querySelector('.swal2-container .swal2-popup');
+      if (isVisible(swalPopup)) {
+        const title = (swalPopup.querySelector('.swal2-title')?.innerText || '').trim();
+        const html = (swalPopup.querySelector('.swal2-html-container')?.innerText || '').trim();
+        const combined = (title + (html ? ' - ' + html : '')).trim();
+        const lower = combined.toLowerCase();
+        const isLoggedIn = Boolean(
+          (window.useUserStore && window.pinia && window.useUserStore(window.pinia).id_token) ||
+            (window.CommonHistory && window.CommonHistory.getItem('id_token'))
+        );
+        const confirmBtn = swalPopup.querySelector('.swal2-confirm');
+        const confirmText = (confirmBtn?.innerText || '').trim().toLowerCase();
+
+        if (isLoggedIn && (lower.includes('consume your credits') || confirmText.includes('continue use'))) {
+          if (autoConfirmCredits && confirmBtn) {
+            confirmBtn.click();
+            return { status: 'RUNNING', progress: 'Đang dùng credits tài khoản để tiếp tục...' };
+          }
+          return { status: 'CREDIT_CONFIRM', message: combined };
+        }
+        if (lower.includes('insufficient credit') || lower.includes('buy credit') || lower.includes('purchase credit')) {
+          return { status: 'OUT_OF_CREDITS', message: combined };
+        }
+        if (lower.includes('daily limit') || lower.includes('free quota') || lower.includes('sign in') || lower.includes('login')) {
+          return { status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN', message: combined };
+        }
+        if (lower.includes('overloaded')) {
+          return { status: 'OVERLOADED', message: combined };
+        }
+        return { status: 'SWAL', message: combined };
+      }
+
+      const errToast = document.querySelector('.el-message--error .el-message__content');
+      if (errToast && isVisible(errToast.closest('.el-message'))) {
+        const msg = (errToast.innerText || '').trim();
+        if (msg) return { status: 'ERROR', message: msg };
+      }
+
+      const wrapper = document.querySelector('.result-wrapper');
+      const wrapperVisible = isVisible(wrapper);
+      if (wrapperVisible) {
+        let foundUrl = '';
+        const link = wrapper.querySelector('a[href*="imgurl="]');
+        if (link) {
+          try {
+            const u = new URL(link.href);
+            const imgUrl = u.searchParams.get('imgurl');
+            if (imgUrl && imgUrl.startsWith('http')) foundUrl = imgUrl;
+          } catch (_) {}
+        }
+        if (!foundUrl) {
+          const imgs = wrapper.querySelectorAll('.el-image img');
+          for (const img of imgs) {
+            const elImg = img.closest('.el-image');
+            if (elImg && !isVisible(elImg)) continue;
+            const src = img.src || '';
+            if (src.startsWith('http') && !src.includes('face_b0736509')) {
+              foundUrl = src;
+              break;
+            }
+          }
+        }
+        if (foundUrl) {
+          return { status: 'RESULT_VISIBLE', url: foundUrl, isNew: foundUrl !== prevUrl };
+        }
+      }
+
+      let progress = '';
+      const progressEl = document.querySelector('#faceswap p.text-center');
+      if (progressEl && progressEl.offsetParent !== null) {
+        progress = (progressEl.innerText || '').replace(/\s+/g, ' ').trim();
+      }
+      return { status: 'RUNNING', wrapperVisible, progress };
+    },
+    { prevUrl, autoConfirmCredits }
+  );
+}
+
+async function saveOutputBuffer(buf, index) {
+  const fmt = detectImageFormat(buf);
+  const sub = effectiveSaveSubfolder();
+  const targetDir = sub ? path.join(OUTPUT_DIR, sub) : OUTPUT_DIR;
+  await fsp.mkdir(targetDir, { recursive: true });
+  const filename = `faceswap_${Date.now()}_${index}.${fmt.ext}`;
+  const fullPath = path.join(targetDir, filename);
+  await fsp.writeFile(fullPath, buf);
+  const relPath = sub ? `${sub}/${filename}` : filename;
+  return {
+    fullPath,
+    relPath,
+    url: `/output/${relPath.split('/').map(encodeURIComponent).join('/')}`,
+  };
+}
+
+async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
+  if (isRunning || !sourceFace || targets.length === 0) return;
+
+  const indicesToRun = [];
+  if (retryErrorsOnly) {
+    targets.forEach((t, idx) => {
+      if (t.status === 'error') {
+        t.status = 'waiting';
+        t.errorMessage = null;
+        indicesToRun.push(idx);
+      }
+    });
+  } else {
+    const allDone = targets.every((t) => t.status === 'done');
+    if (allDone) {
+      targets.forEach((t) => {
+        t.status = 'waiting';
+        t.savedUrl = null;
+        t.savedRelPath = null;
+        t.errorMessage = null;
+      });
+    } else {
+      targets.forEach((t) => {
+        if (t.status === 'error' || t.status === 'processing') {
+          t.status = 'waiting';
+          t.errorMessage = null;
+        }
+      });
+    }
+    targets.forEach((t, idx) => {
+      if (t.status !== 'done') indicesToRun.push(idx);
+    });
+  }
+
+  if (indicesToRun.length === 0) return;
+
+  isRunning = true;
+  cancelRequested = false;
+  hitNeedLogin = false;
+  runTotalCount = indicesToRun.length;
+  runProcessedCount = 0;
+  itemDurationMs = [];
+  statusLog = 'Đang khởi động trình duyệt tự động...';
+  broadcastState();
+
+  let needPageReload = true;
+  let needSourceUpload = true;
+  let hitLimitOrAuth = false;
+  const exhaustedAccountKeys = new Set();
+  const accountCheckRef = { checkedAllOnce: false };
+  const pendingSaves = [];
+  const maxAttempts = prefs.autoRetry ? 3 : 1;
+
+  const downloadAndSave = async (itemIdx, resultImgUrl, itemStart) => {
+    let dlErr = null;
+    for (let dlTry = 0; dlTry < 2; dlTry++) {
+      try {
+        const resp = await fetch(resultImgUrl, {
+          headers: { Referer: TARGET_URL, 'User-Agent': MOBILE_UA },
+          signal: AbortSignal.timeout(30000),
+        });
+        if (resp.ok) {
+          const arrBuf = await resp.arrayBuffer();
+          const buf = Buffer.from(arrBuf);
+          if (buf.length > 0) {
+            const saved = await saveOutputBuffer(buf, itemIdx + 1);
+            targets[itemIdx].savedUrl = saved.url;
+            targets[itemIdx].savedRelPath = saved.relPath;
+            targets[itemIdx].status = 'done';
+            targets[itemIdx].errorMessage = null;
+            itemDurationMs.push(Date.now() - itemStart);
+            runProcessedCount++;
+            broadcastState();
+            return;
+          }
+        }
+        dlErr = `Tải ảnh kết quả thất bại (HTTP ${resp.status})`;
+      } catch (e) {
+        dlErr = `Lỗi tải ảnh kết quả: ${e.message}`;
+      }
+      if (dlTry === 0) await new Promise((r) => setTimeout(r, 2000));
+    }
+    targets[itemIdx].status = 'error';
+    targets[itemIdx].errorMessage = dlErr || 'Tải ảnh kết quả thất bại';
+    runProcessedCount++;
+    broadcastState();
+  };
+
+  try {
+    const page = await ensureBrowser({ headless: browserHeadless });
+
+    for (let pos = 0; pos < indicesToRun.length; pos++) {
+      const i = indicesToRun[pos];
+      if (cancelRequested) break;
+
+      const itemStart = Date.now();
+      let itemDispatched = false;
+      let finalError = null;
+      targets[i].status = 'processing';
+      targets[i].errorMessage = null;
+      broadcastState();
+
+      let attempt = 0;
+      while (attempt < maxAttempts) {
+        if (cancelRequested) break;
+        let shouldRetry = false;
+        let freeRetry = false;
+        let attemptError = null;
+
+        statusLog = needPageReload
+          ? `Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${targets.length}...`
+          : `Đang chuẩn bị ảnh ${i + 1}/${targets.length}...`;
+        broadcastState();
+
+        try {
+          if (needPageReload) {
+            await loadFreshPage();
+            if (cancelRequested) break;
+            needPageReload = false;
+            needSourceUpload = true;
+          }
+
+          statusLog = `Đang nạp ảnh ${i + 1}/${targets.length} lên web...`;
+          broadcastState();
+
+          const startRes = await injectAndStartSwap(page, {
+            targetPath: targets[i].path,
+            sourcePath: sourceFace.path,
+            forceUploadSource: needSourceUpload,
+          });
+          if (cancelRequested) break;
+
+          if (!startRes.ok) {
+            attemptError = `${startRes.code || 'ERR'}: ${startRes.message || 'Không rõ lỗi'}`;
+            needPageReload = true;
+            shouldRetry = true;
+          } else {
+            needSourceUpload = false;
+            const prevUrl = String(startRes.prevUrl || '');
+            statusLog = `AI đang xử lý ảnh ${i + 1}/${targets.length}...`;
+            broadcastState();
+
+            let resultImgUrl = null;
+            let pollError = null;
+            let sawTransition = prevUrl.length === 0;
+
+            for (let sec = 0; sec < 90; sec++) {
+              await new Promise((r) => setTimeout(r, 1000));
+              if (cancelRequested) break;
+
+              const poll = await pollSwapStatus(page, prevUrl, prefs.autoUseCredits);
+              const st = String(poll.status || 'RUNNING');
+
+              if (st === 'NEED_LOGIN' || st === 'OUT_OF_CREDITS') {
+                const switched = await tryAutoSwitchAccountForBatch(
+                  exhaustedAccountKeys,
+                  accountCheckRef
+                );
+                if (cancelRequested) break;
+                if (switched) {
+                  needPageReload = true;
+                  needSourceUpload = true;
+                  freeRetry = true;
+                  shouldRetry = true;
+                  break;
+                }
+                if (st === 'NEED_LOGIN') {
+                  pollError = 'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản để tiếp tục.';
+                  hitNeedLogin = true;
+                } else {
+                  pollError =
+                    prefs.autoSwitchAccount && savedAccounts.length > 1
+                      ? 'Tất cả tài khoản đã lưu đều hết credits.'
+                      : 'Tài khoản đã hết credits. Mở mục Tài khoản để nhận điểm hoặc chuyển tài khoản.';
+                  hitNeedLogin = false;
+                }
+                hitLimitOrAuth = true;
+                break;
+              } else if (st === 'CREDIT_CONFIRM') {
+                pollError =
+                  'Đã hết lượt miễn phí hôm nay. Bật "Tự động dùng Credits" trong mục Tài khoản.';
+                hitLimitOrAuth = true;
+                break;
+              } else if (st === 'OVERLOADED') {
+                pollError = 'Trang web đang quá tải, vui lòng thử lại sau.';
+                needPageReload = true;
+                shouldRetry = true;
+                break;
+              } else if (st === 'SWAL' || st === 'ERROR') {
+                pollError = String(poll.message || 'Lỗi từ trang web');
+                needPageReload = true;
+                break;
+              } else if (st === 'RESULT_VISIBLE') {
+                const foundUrl = String(poll.url || '');
+                if (foundUrl && (poll.isNew || sawTransition)) {
+                  resultImgUrl = foundUrl;
+                  break;
+                }
+              } else {
+                if (poll.wrapperVisible === false) sawTransition = true;
+                if (poll.progress) {
+                  statusLog = `Ảnh ${i + 1}/${targets.length}: ${poll.progress}`;
+                  broadcastState();
+                }
+              }
+            }
+
+            if (cancelRequested) break;
+            if (hitLimitOrAuth) {
+              finalError = pollError;
+              break;
+            }
+
+            if (resultImgUrl) {
+              if (pendingSaves.length >= 3) {
+                await pendingSaves.shift();
+              }
+              pendingSaves.push(downloadAndSave(i, resultImgUrl, itemStart));
+              itemDispatched = true;
+              break;
+            } else if (pollError) {
+              attemptError = pollError;
+            } else if (!freeRetry) {
+              attemptError = `Quá thời gian chờ (90s) ở ảnh ${i + 1}`;
+              needPageReload = true;
+              shouldRetry = true;
+            }
+          }
+        } catch (e) {
+          if (cancelRequested) break;
+          attemptError = `Lỗi ngoại lệ: ${e.message}`;
+          needPageReload = true;
+          shouldRetry = true;
+        }
+
+        if (cancelRequested) break;
+        if (freeRetry && shouldRetry) continue;
+
+        if (shouldRetry && attempt + 1 < maxAttempts) {
+          const delaySec = attempt === 0 ? 4 : 7;
+          statusLog = `Ảnh ${i + 1} gặp lỗi tạm thời — tự thử lại lần ${attempt + 1}/${maxAttempts - 1}...`;
+          broadcastState();
+          for (let w = 0; w < delaySec && !cancelRequested; w++) {
+            await new Promise((r) => setTimeout(r, 1000));
+          }
+          attempt++;
+        } else {
+          finalError = attemptError;
+          break;
+        }
+      }
+
+      if (cancelRequested) {
+        if (!itemDispatched && targets[i].status === 'processing') {
+          targets[i].status = 'waiting';
+        }
+        break;
+      }
+
+      if (!itemDispatched) {
+        targets[i].status = 'error';
+        targets[i].errorMessage = finalError || 'Lỗi không rõ nguyên nhân';
+        statusLog = targets[i].errorMessage;
+        if (!hitLimitOrAuth) runProcessedCount++;
+        broadcastState();
+        if (hitLimitOrAuth) break;
+      }
+    }
+
+    if (pendingSaves.length > 0) {
+      statusLog = `Đang hoàn tất tải & lưu ${pendingSaves.length} ảnh cuối...`;
+      broadcastState();
+      await Promise.all(pendingSaves);
+    }
+  } catch (e) {
+    statusLog = `Lỗi: ${e.message}`;
+  } finally {
+    isRunning = false;
+    const done = targets.filter((t) => t.status === 'done').length;
+    if (!hitLimitOrAuth && !statusLog.startsWith('Lỗi:')) {
+      statusLog = cancelRequested
+        ? `Đã dừng (${done}/${targets.length} ảnh)`
+        : `Hoàn tất ${done}/${targets.length} ảnh`;
+    }
+    broadcastState();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gallery Scanner
+// ---------------------------------------------------------------------------
+async function listGalleryImages() {
+  const entries = [];
+  async function walk(dir, relFolder) {
+    let items;
+    try {
+      items = await fsp.readdir(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+    for (const item of items) {
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        const nextFolder = relFolder ? `${relFolder}/${item.name}` : item.name;
+        await walk(full, nextFolder);
+      } else if (/\.(png|jpe?g|webp)$/i.test(item.name)) {
+        const st = await fsp.stat(full).catch(() => null);
+        const relPath = relFolder ? `${relFolder}/${item.name}` : item.name;
+        entries.push({
+          relPath,
+          name: item.name,
+          folder: relFolder,
+          mtimeMs: st ? st.mtimeMs : 0,
+          url: `/output/${relPath.split('/').map(encodeURIComponent).join('/')}`,
+        });
+      }
+    }
+  }
+  await walk(OUTPUT_DIR, '');
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return entries;
+}
+
+// ---------------------------------------------------------------------------
+// Express App & Routes
+// ---------------------------------------------------------------------------
+loadLocalData();
+
+const app = express();
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+app.use(express.json({ limit: '10mb' }));
+app.use(express.static(path.join(ROOT_DIR, 'public')));
+app.use('/output', express.static(OUTPUT_DIR));
+
+const storage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
+  filename: (_req, file, cb) => {
+    const ext = path.extname(file.originalname || '.jpg') || '.jpg';
+    cb(null, `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`);
+  },
+});
+const upload = multer({ storage });
+
+app.get('/api/events', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+  sseClients.add(res);
+  res.write(`data: ${JSON.stringify(getPublicState())}\n\n`);
+  req.on('close', () => sseClients.delete(res));
+});
+
+app.get('/api/state', (_req, res) => res.json(getPublicState()));
+
+app.get('/api/file', (req, res) => {
+  const filePath = String(req.query.p || '');
+  const resolved = path.resolve(filePath);
+  if (!resolved.startsWith(DATA_DIR) && !resolved.startsWith(OUTPUT_DIR)) {
+    return res.status(403).end();
+  }
+  if (!fs.existsSync(resolved)) return res.status(404).end();
+  res.sendFile(resolved);
+});
+
+app.post('/api/source-face', upload.single('face'), (req, res) => {
+  if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
+  if (!req.file) return res.status(400).json({ error: 'Chưa chọn ảnh khuôn mặt' });
+  sourceFace = {
+    path: req.file.path,
+    name: req.file.originalname || 'source.jpg',
+    presetId: null,
+  };
+  prefs.lastPresetId = '';
+  savePrefs().catch(() => {});
+  broadcastState();
+  res.json({ ok: true });
+});
+
+app.post('/api/presets', async (req, res) => {
+  if (isRunning || !sourceFace) {
+    return res.status(400).json({ error: 'Chưa có ảnh khuôn mặt để lưu mẫu' });
+  }
+  const cleanName = String(req.body.name || '').trim() || `Mẫu #${facePresets.length + 1}`;
+  const bytes = await fsp.readFile(sourceFace.path);
+  const fmt = detectImageFormat(bytes);
+  const id = `preset_${Date.now()}`;
+  const outPath = path.join(PRESET_DIR, `${id}.${fmt.ext}`);
+  await fsp.writeFile(outPath, bytes);
+  const preset = { id, name: cleanName, path: outPath };
+  facePresets = [preset, ...facePresets];
+  sourceFace = { path: outPath, name: cleanName, presetId: id };
+  prefs.lastPresetId = id;
+  await Promise.all([savePresetsFile(), savePrefs()]);
+  broadcastState();
+  res.json({ ok: true, preset });
+});
+
+app.post('/api/presets/:id/select', async (req, res) => {
+  if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
+  const preset = facePresets.find((p) => p.id === req.params.id);
+  if (!preset) return res.status(404).json({ error: 'Không tìm thấy mẫu' });
+  sourceFace = { path: preset.path, name: preset.name, presetId: preset.id };
+  prefs.lastPresetId = preset.id;
+  await savePrefs();
+  broadcastState();
+  res.json({ ok: true });
+});
+
+app.delete('/api/presets/:id', async (req, res) => {
+  const idx = facePresets.findIndex((p) => p.id === req.params.id);
+  if (idx < 0) return res.status(404).json({ error: 'Không tìm thấy mẫu' });
+  const [removed] = facePresets.splice(idx, 1);
+  await fsp.unlink(removed.path).catch(() => {});
+  if (sourceFace && sourceFace.presetId === removed.id) {
+    sourceFace.presetId = null;
+    prefs.lastPresetId = '';
+    await savePrefs();
+  }
+  await savePresetsFile();
+  broadcastState();
+  res.json({ ok: true });
+});
+
+app.post('/api/targets', upload.array('targets'), (req, res) => {
+  if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
+  const append = req.body.append === 'true';
+  const files = req.files || [];
+  const hasLimit = prefs.maxBatchLimit > 0;
+  const remaining = hasLimit
+    ? append
+      ? Math.max(0, prefs.maxBatchLimit - targets.length)
+      : prefs.maxBatchLimit
+    : files.length;
+
+  const picked = hasLimit ? files.slice(0, remaining) : files;
+  const newItems = picked.map((f) => ({
+    id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    path: f.path,
+    name: f.originalname || path.basename(f.path),
+    status: 'waiting',
+    savedUrl: null,
+    savedRelPath: null,
+    errorMessage: null,
+  }));
+
+  if (append) {
+    targets = [...targets, ...newItems];
+    const limitTxt = hasLimit ? `/${prefs.maxBatchLimit}` : '';
+    statusLog = `Đã thêm ${newItems.length} ảnh (${targets.length}${limitTxt})`;
+  } else {
+    targets = newItems;
+    runTotalCount = 0;
+    runProcessedCount = 0;
+    itemDurationMs = [];
+    statusLog = `Đã chọn ${targets.length} ảnh — sẵn sàng chạy`;
+  }
+  broadcastState();
+  res.json({ ok: true, added: newItems.length, total: targets.length });
+});
+
+app.delete('/api/targets/:id', (req, res) => {
+  if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
+  targets = targets.filter((t) => t.id !== req.params.id);
+  if (targets.length === 0) {
+    statusLog = 'Sẵn sàng';
+  }
+  broadcastState();
+  res.json({ ok: true });
+});
+
+app.delete('/api/targets', (_req, res) => {
+  if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
+  targets = [];
+  runTotalCount = 0;
+  runProcessedCount = 0;
+  itemDurationMs = [];
+  statusLog = 'Sẵn sàng';
+  broadcastState();
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/start', (req, res) => {
+  if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
+  if (!sourceFace || targets.length === 0) {
+    return res.status(400).json({ error: 'Cần chọn ảnh khuôn mặt gốc và ít nhất 1 ảnh mục tiêu' });
+  }
+  const retryErrorsOnly = Boolean(req.body && req.body.retryErrorsOnly);
+  startBatchAutomation({ retryErrorsOnly }).catch(() => {});
+  res.json({ ok: true });
+});
+
+app.post('/api/batch/stop', (_req, res) => {
+  cancelRequested = true;
+  statusLog = 'Đang dừng tiến trình...';
+  broadcastState();
+  res.json({ ok: true });
+});
+
+app.post('/api/prefs', async (req, res) => {
+  const b = req.body || {};
+  if (typeof b.maxBatchLimit === 'number' && b.maxBatchLimit >= 0) {
+    prefs.maxBatchLimit = Math.floor(b.maxBatchLimit);
+  }
+  if (typeof b.autoRetry === 'boolean') prefs.autoRetry = b.autoRetry;
+  if (typeof b.notifyOnDone === 'boolean') prefs.notifyOnDone = b.notifyOnDone;
+  if (['defaultRoot', 'byDate', 'custom'].includes(b.folderMode)) {
+    prefs.folderMode = b.folderMode;
+  }
+  if (typeof b.customFolderName === 'string') {
+    prefs.customFolderName = b.customFolderName;
+  }
+  if (typeof b.autoUseCredits === 'boolean') prefs.autoUseCredits = b.autoUseCredits;
+  if (typeof b.autoDailyCheckIn === 'boolean') prefs.autoDailyCheckIn = b.autoDailyCheckIn;
+  if (typeof b.autoSwitchAccount === 'boolean') prefs.autoSwitchAccount = b.autoSwitchAccount;
+  await savePrefs();
+  broadcastState();
+  res.json({ ok: true, prefs });
+});
+
+app.post('/api/account/refresh', async (req, res) => {
+  try {
+    const data = await refreshAccountState({ verifyWithServer: Boolean(req.body?.verifyWithServer) });
+    res.json({ ok: true, data });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/account/check-all', async (_req, res) => {
+  try {
+    const data = await checkAllSavedAccountsCredits();
+    res.json({ ok: true, data });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/account/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const r = await loginWithEmail(String(email || '').trim(), String(password || ''));
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/account/open-browser', async (_req, res) => {
+  try {
+    const page = await ensureBrowser({ headless: false });
+    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    res.json({
+      ok: true,
+      message: 'Đã mở cửa sổ trình duyệt aifaceswap.io. Hãy đăng nhập xong rồi bấm "Làm mới" trên web app.',
+    });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/account/switch', async (req, res) => {
+  try {
+    const r = await switchSavedAccount(String(req.body?.key || ''));
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/account/claim', async (_req, res) => {
+  try {
+    const r = await claimDailyCredits();
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/account/logout', async (_req, res) => {
+  try {
+    await logoutAccount();
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.delete('/api/account/:key', async (req, res) => {
+  try {
+    await removeSavedAccount(decodeURIComponent(req.params.key));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.get('/api/gallery', async (_req, res) => {
+  const entries = await listGalleryImages();
+  res.json({ entries });
+});
+
+app.post('/api/gallery/delete', async (req, res) => {
+  const relPaths = Array.isArray(req.body?.relPaths) ? req.body.relPaths : [];
+  for (const rel of relPaths) {
+    const resolved = path.resolve(OUTPUT_DIR, String(rel));
+    if (resolved.startsWith(OUTPUT_DIR)) {
+      await fsp.unlink(resolved).catch(() => {});
+    }
+  }
+  res.json({ ok: true });
+});
+
+app.listen(PORT, () => {
+  console.log(`My-AI-faceswap Web đang chạy tại http://localhost:${PORT}`);
+});

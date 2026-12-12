@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FaceSwap Auto — Web</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">FS</div>
+      <div>
+        <h1>FaceSwap Auto</h1>
+        <p class="subtitle">Phiên bản Web đồng bộ với App</p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btn-server" class="chip-btn" title="Kết nối máy chủ tự động hóa">
+        <span id="server-dot" class="dot dot-off"></span>
+        <span id="server-label">Máy chủ</span>
+      </button>
+      <button id="btn-account" class="chip-btn" title="Quản lý tài khoản">
+        <span id="account-chip-label">Tài khoản</span>
+      </button>
+      <button id="btn-settings" class="icon-btn" title="Cài đặt batch & thư mục lưu">⚙️</button>
+    </div>
+  </header>
+
+  <div id="server-banner" class="server-banner hidden">
+    <div class="server-banner-inner">
+      <div class="server-banner-text">
+        <strong>Chưa kết nối máy chủ xử lý cục bộ</strong> — Để chạy ghép ảnh tự động từ trang GitHub Pages này, hãy chạy backend trên máy (<code>cd web_app &amp;&amp; npm install &amp;&amp; npx playwright install chromium &amp;&amp; npm start</code>) rồi kết nối:
+      </div>
+      <div class="server-banner-controls">
+        <input id="input-server-url" type="url" class="input-dark" placeholder="http://localhost:3456" />
+        <button id="btn-server-connect" class="btn-primary" style="flex:0 0 auto">Kết nối</button>
+      </div>
+    </div>
+  </div>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="swap">Ghép ảnh hàng loạt</button>
+    <button class="tab" data-tab="gallery">Thư viện (<span id="gallery-count">0</span>)</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: BATCH SWAP -->
+    <section id="tab-swap" class="tab-panel active">
+      <div class="grid-layout">
+        <!-- Left column: Source face + Presets + Controls -->
+        <div class="panel">
+          <div class="panel-header">
+            <h2>1. Khuôn mặt gốc</h2>
+            <div class="row-gap">
+              <button id="btn-save-preset" class="btn-text" disabled>Lưu mẫu</button>
+              <label class="btn-text file-trigger">
+                Chọn mặt
+                <input id="input-face" type="file" accept="image/*" hidden />
+              </label>
+            </div>
+          </div>
+
+          <div id="face-dropzone" class="face-card">
+            <img id="face-preview" alt="Khuôn mặt gốc" class="hidden" />
+            <div id="face-placeholder" class="placeholder">
+              Chưa chọn ảnh khuôn mặt<br />
+              <span>Bấm "Chọn mặt" hoặc kéo thả ảnh vào đây</span>
+            </div>
+          </div>
+
+          <div id="presets-wrap" class="presets-wrap hidden">
+            <div class="presets-label">Mẫu đã lưu:</div>
+            <div id="presets-list" class="presets-list"></div>
+          </div>
+
+          <div class="status-box">
+            <div class="status-row">
+              <span id="status-log" class="status-text">Sẵn sàng</span>
+              <span id="status-eta" class="eta-badge hidden"></span>
+            </div>
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button id="btn-start" class="btn-primary" disabled>Bắt đầu ghép ảnh</button>
+            <button id="btn-retry-errors" class="btn-secondary hidden">Thử lại ảnh lỗi</button>
+            <button id="btn-stop" class="btn-danger hidden">Dừng</button>
+          </div>
+        </div>
+
+        <!-- Right column: Target list -->
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>2. Danh sách ảnh (<span id="target-count-label">0/100</span>)</h2>
+              <button id="btn-folder-hint" class="folder-hint">
+                📁 Lưu: output/<span id="album-display">AIFaceSwap_Auto</span>
+              </button>
+            </div>
+            <div class="row-gap">
+              <button id="btn-clear-targets" class="btn-text danger hidden">Xóa hết</button>
+              <label id="lbl-append-targets" class="btn-text file-trigger hidden">
+                + Thêm ảnh
+                <input id="input-targets-append" type="file" accept="image/*" multiple hidden />
+              </label>
+              <label class="btn-text file-trigger">
+                Chọn ảnh
+                <input id="input-targets" type="file" accept="image/*" multiple hidden />
+              </label>
+            </div>
+          </div>
+
+          <div id="targets-dropzone" class="targets-area">
+            <div id="targets-empty" class="placeholder">
+              Chưa chọn ảnh mục tiêu nào<br />
+              <span>Kéo thả nhiều ảnh vào đây hoặc bấm "Chọn ảnh"</span>
+            </div>
+            <div id="targets-grid" class="thumb-grid hidden"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: GALLERY -->
+    <section id="tab-gallery" class="tab-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <div class="row-gap">
+            <h2>Thư viện ảnh đã ghép</h2>
+            <select id="gallery-folder-filter" class="select-dark">
+              <option value="">Tất cả thư mục</option>
+            </select>
+          </div>
+          <div class="row-gap">
+            <button id="btn-gallery-delete-selected" class="btn-text danger hidden">
+              Xóa đã chọn (<span id="selected-count">0</span>)
+            </button>
+            <button id="btn-gallery-refresh" class="btn-text">Làm mới</button>
+          </div>
+        </div>
+        <div id="gallery-empty" class="placeholder">Chưa có ảnh kết quả nào trong thư mục output</div>
+        <div id="gallery-grid" class="thumb-grid gallery-grid hidden"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: SETTINGS -->
+  <div id="modal-settings" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Cài đặt chạy batch & thư mục lưu</h3>
+        <button class="icon-btn modal-close" data-close="modal-settings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-group">
+          <label class="field-label">Số ảnh tối đa mỗi đợt</label>
+          <div id="limit-chips" class="chip-group">
+            <button class="chip" data-limit="20">20 ảnh</button>
+            <button class="chip" data-limit="50">50 ảnh</button>
+            <button class="chip" data-limit="100">100 ảnh</button>
+            <button class="chip" data-limit="200">200 ảnh</button>
+            <button class="chip" data-limit="0">Không giới hạn</button>
+          </div>
+        </div>
+
+        <label class="switch-row">
+          <div>
+            <div>Tự động thử lại khi lỗi mạng / web quá tải</div>
+            <small>Thử lại tối đa 2 lần trước khi báo lỗi</small>
+          </div>
+          <input id="pref-auto-retry" type="checkbox" />
+        </label>
+
+        <hr class="divider" />
+
+        <div class="field-group">
+          <label class="field-label">Thư mục lưu ảnh kết quả</label>
+          <div id="folder-chips" class="chip-group">
+            <button class="chip" data-folder="defaultRoot">Mặc định</button>
+            <button class="chip" data-folder="byDate">Theo ngày</button>
+            <button class="chip" data-folder="custom">Tùy chỉnh</button>
+          </div>
+          <input
+            id="pref-custom-folder"
+            type="text"
+            class="input-dark hidden"
+            placeholder="Tên thư mục con (ví dụ: Bo_Anh_Bien)"
+          />
+          <div class="folder-preview">📁 output/<span id="settings-folder-preview">AIFaceSwap_Auto</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ACCOUNT -->
+  <div id="modal-account" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Quản lý tài khoản aifaceswap.io</h3>
+        <button class="icon-btn modal-close" data-close="modal-account">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="account-summary" class="account-box">Chưa đăng nhập</div>
+
+        <div class="row-gap wrap">
+          <button id="btn-acc-refresh" class="btn-secondary">Làm mới</button>
+          <button id="btn-acc-check-all" class="btn-secondary">Kiểm tra tất cả credits</button>
+          <button id="btn-acc-claim" class="btn-primary hidden">Nhận điểm hôm nay</button>
+          <button id="btn-acc-browser" class="btn-secondary">Đăng nhập Google (mở trình duyệt)</button>
+          <button id="btn-acc-logout" class="btn-text danger hidden">Đăng xuất</button>
+        </div>
+
+        <form id="form-email-login" class="login-form">
+          <input id="login-email" type="email" class="input-dark" placeholder="Email aifaceswap.io" required />
+          <input id="login-password" type="password" class="input-dark" placeholder="Mật khẩu" required />
+          <button type="submit" class="btn-primary">Đăng nhập Email</button>
+        </form>
+
+        <div id="account-msg" class="msg-text hidden"></div>
+
+        <div class="field-group">
+          <label class="field-label">Tài khoản đã lưu</label>
+          <div id="saved-accounts-list" class="saved-accounts-list"></div>
+        </div>
+
+        <hr class="divider" />
+
+        <label class="switch-row">
+          <div>Tự động dùng Credits khi hết lượt miễn phí</div>
+          <input id="pref-auto-credits" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <div>Tự động điểm danh nhận credits hằng ngày</div>
+          <input id="pref-auto-checkin" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <div>
+            <div>Tự động chuyển tài khoản khác khi hết credits</div>
+            <small>Tự tìm tài khoản đã lưu còn điểm để chạy tiếp batch</small>
+          </div>
+          <input id="pref-auto-switch" type="checkbox" />
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PREVIEW & BEFORE/AFTER COMPARE -->
+  <div id="modal-preview" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h3 id="preview-title">Xem ảnh kết quả</h3>
+        <div class="row-gap">
+          <button id="btn-compare-toggle" class="btn-secondary hidden">So sánh Trước/Sau</button>
+          <a id="btn-preview-download" class="btn-primary" download>Tải về</a>
+          <button class="icon-btn modal-close" data-close="modal-preview">✕</button>
+        </div>
+      </div>
+      <div class="modal-body preview-body">
+        <div id="preview-single" class="preview-stage">
+          <img id="preview-img" alt="Kết quả" />
+        </div>
+        <div id="preview-compare" class="compare-stage hidden">
+          <img id="compare-after" class="compare-img" alt="Sau" />
+          <div id="compare-before-wrap" class="compare-before-wrap">
+            <img id="compare-before" class="compare-img" alt="Trước" />
+          </div>
+          <input id="compare-slider" type="range" min="0" max="100" value="50" class="compare-slider" />
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

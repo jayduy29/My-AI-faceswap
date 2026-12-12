@@ -1,0 +1,14 @@
+{
+  "name": "my-ai-faceswap-web",
+  "version": "1.0.0",
+  "description": "Web version of My-AI-faceswap — Auto batch face swap via aifaceswap.io with multi-account auto-switch, presets, pipelined downloads, and gallery",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "playwright": "^1.49.1"
+  }
+}
