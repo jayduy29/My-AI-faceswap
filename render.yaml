@@ -5,6 +5,8 @@ services:
     rootDir: web_app
     dockerfilePath: ./Dockerfile
     plan: free
+    branch: main
+    autoDeploy: true
     envVars:
       - key: PORT
         value: "7860"

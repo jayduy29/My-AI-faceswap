@@ -2931,6 +2931,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               if (resultImgUrl != null) {
                 swapsSinceReload++;
                 lastSwapDoneAt = DateTime.now();
+                // aifaceswap.io dùng token/Turnstile 1 lần — luôn tải lại trang cho ảnh kế tiếp để tránh "The page has expired"
+                needPageReload = true;
+                needSourceUpload = true;
                 // Giới hạn tối đa 3 tác vụ tải/lưu chạy nền song song để tiết kiệm RAM
                 if (pendingSaves.length >= 3) {
                   await pendingSaves.removeAt(0);

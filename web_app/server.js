@@ -1455,6 +1455,9 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
             if (resultImgUrl) {
               swapsSinceReload++;
               lastSwapDoneAt = Date.now();
+              // aifaceswap.io dùng token/Turnstile dùng 1 lần — luôn tải lại trang cho ảnh sau để không bao giờ gặp "The page has expired"
+              needPageReload = true;
+              needSourceUpload = true;
               if (pendingSaves.length >= 3) {
                 await pendingSaves.shift();
               }
