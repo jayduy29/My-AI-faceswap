@@ -673,9 +673,9 @@ async function loginWithEmail(email, password) {
   const page = await ensureOnTargetOrigin();
   const res = await page.evaluate(
     new Function(
-      'email',
-      'password',
+      'creds',
       `return (async () => {
+        const { email, password } = creds;
         ${ACCOUNT_JS_HELPERS}
         for (let k = 0; k < 20; k++) {
           if (window.MYGLOBAL && window.MYGLOBAL.verify_axios) break;
@@ -717,8 +717,7 @@ async function loginWithEmail(email, password) {
         }
       })();`
     ),
-    email,
-    password
+    { email, password }
   );
   if (res && res.ok && res.sync) {
     applySyncPayload(res.sync);
