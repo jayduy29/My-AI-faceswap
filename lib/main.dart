@@ -313,7 +313,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   List<FacePreset> _facePresets = [];
   String? _selectedPresetId;
   int _maxBatchLimit = 100; // 0 = không giới hạn
-  int _concurrency = 3; // 1 | 2 | 3 ảnh xử lý cùng lúc
+  int _concurrency = 1; // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web bận)
   bool _autoRetry = true;
   bool _keepScreenOn = true;
   bool _notifyOnDone = true;
@@ -394,8 +394,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   final parsed = rawConc is int
                       ? rawConc
                       : int.tryParse(rawConc.toString());
-                  if (parsed != null && parsed >= 1 && parsed <= 3) {
-                    _concurrency = parsed;
+                  if (parsed != null && parsed >= 1) {
+                    _concurrency = parsed.clamp(1, 2);
                   }
                 }
                 if (decoded.containsKey('autoRetry')) {
@@ -1094,23 +1094,23 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   }
 
   Future<void> _waitForSwapPageReady(InAppWebViewController ctrl) async {
-    for (int k = 0; k < 28; k++) {
+    for (int k = 0; k < 36; k++) {
       if (!mounted) return;
       try {
         final dynamic ok = await ctrl
             .evaluateJavascript(
               source:
-                  "Boolean(window.MYGLOBAL && document.querySelector('#faceswap'))",
+                  "Boolean(window.MYGLOBAL && (document.querySelector('#sourceImage input[type=\"file\"]') || document.querySelectorAll('#faceswap input[type=\"file\"]').length >= 2))",
             )
             .timeout(const Duration(seconds: 4));
         if (ok == true) break;
       } catch (_) {}
-      await Future.delayed(const Duration(milliseconds: 350));
+      await Future.delayed(const Duration(milliseconds: 250));
     }
-    await Future.delayed(const Duration(milliseconds: 1000));
+    await Future.delayed(const Duration(milliseconds: 500));
   }
 
-  Future<void> _loadFreshPage() async {
+  Future<void> _loadFreshPage({bool hardReset = false}) async {
     if (_webController == null) return;
 
     // Xóa trạng thái task treo cũ trong localStorage (nếu có) trước khi tải lại
@@ -1129,6 +1129,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           .timeout(const Duration(seconds: 5));
     } catch (_) {}
 
+    if (hardReset) {
+      try {
+        await _webController!
+            .loadUrl(urlRequest: URLRequest(url: WebUri('about:blank')))
+            .timeout(const Duration(seconds: 4));
+        await Future.delayed(const Duration(milliseconds: 250));
+      } catch (_) {}
+    }
+
     _pageLoadCompleter = Completer<void>();
     try {
       await _webController!
@@ -1137,7 +1146,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     } catch (_) {}
 
     try {
-      await _pageLoadCompleter!.future.timeout(const Duration(seconds: 22));
+      await _pageLoadCompleter!.future.timeout(const Duration(seconds: 18));
     } catch (_) {
       // Hết timeout onLoadStop vẫn thử chờ DOM mount bên dưới
     }
@@ -2860,7 +2869,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       final String sourceBase64 = base64Encode(sourceBytes);
       final int maxAttempts = _autoRetry ? 4 : 1;
       final int workerCount =
-          _concurrency.clamp(1, min(3, indicesToRun.length));
+          _concurrency.clamp(1, min(2, indicesToRun.length));
 
       bool isPermanentImageError(String msg) {
         final l = msg.toLowerCase();
@@ -2874,7 +2883,17 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             l.contains('inappropriate');
       }
 
-      // Xếp hàng bấm Start giãn cách 3.5s (hoặc theo cooldown khi web báo bận) để không bị "request repeated"
+      // Cơ chế thông minh chống "request repeated":
+      // - Giãn cách thích ứng + jitter ngẫu nhiên giữa các lần bấm Start
+      // - Gặp request repeated/overloaded: tăng giãn cách + đẩy cooldown chung
+      // - Nếu đang chạy 2 luồng mà gặp >= 2 lần request repeated: tự hạ về 1 luồng ổn định
+      // - Sau 2 ảnh thành công sạch liên tiếp: giảm dần giãn cách về mức cơ bản
+      final int baseGapMs = workerCount > 1 ? 5500 : 3000;
+      int adaptiveGapMs = baseGapMs;
+      int repeatedHits = 0;
+      int cleanStreak = 0;
+      bool downshiftedToSingle = false;
+
       Future<void> submitChain = Future<void>.value();
       DateTime? lastSubmitAt;
       DateTime? submitCooldownUntil;
@@ -2886,10 +2905,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             return;
           }
           final DateTime now = DateTime.now();
+          final int jitterMs =
+              lastSubmitAt != null ? (600 + _rng.nextInt(1200)) : 0;
+          final int requiredGap = adaptiveGapMs + jitterMs;
           int waitMs = 0;
           if (lastSubmitAt != null) {
             final int elapsed = now.difference(lastSubmitAt!).inMilliseconds;
-            if (elapsed < 3500) waitMs = max(waitMs, 3500 - elapsed);
+            if (elapsed < requiredGap) waitMs = max(waitMs, requiredGap - elapsed);
           }
           if (submitCooldownUntil != null &&
               submitCooldownUntil!.isAfter(now)) {
@@ -2928,8 +2950,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         return sharedSwitchFuture!;
       }
 
-      // Tạo danh sách các luồng WebView thật gắn trong Stack (thay cho HeadlessInAppWebView hay bị treo JS trên Android)
-      final List<Future<void> Function()> workerLoaders = [_loadFreshPage];
+      // Tạo danh sách các luồng WebView thật gắn trong Stack (tối đa 2 luồng)
+      final List<Future<void> Function({bool hardReset})> workerLoaders = [
+        _loadFreshPage
+      ];
       final List<InAppWebViewController> workerControllers = [_webController!];
 
       final int neededExtra = workerCount - 1;
@@ -2951,7 +2975,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 .timeout(const Duration(seconds: 12));
             final int slot = w;
             workerControllers.add(ctrl);
-            workerLoaders.add(() async {
+            workerLoaders.add(({bool hardReset = false}) async {
               try {
                 await ctrl
                     .evaluateJavascript(source: """
@@ -2967,6 +2991,16 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     .timeout(const Duration(seconds: 4));
               } catch (_) {}
 
+              if (hardReset) {
+                try {
+                  await ctrl
+                      .loadUrl(
+                          urlRequest: URLRequest(url: WebUri('about:blank')))
+                      .timeout(const Duration(seconds: 4));
+                  await Future.delayed(const Duration(milliseconds: 250));
+                } catch (_) {}
+              }
+
               final Completer<void> loadDone = Completer<void>();
               _extraLoadCompleters[slot] = loadDone;
               try {
@@ -2975,7 +3009,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     .timeout(const Duration(seconds: 10));
               } catch (_) {}
               try {
-                await loadDone.future.timeout(const Duration(seconds: 22));
+                await loadDone.future.timeout(const Duration(seconds: 18));
               } catch (_) {}
               await _waitForSwapPageReady(ctrl);
             });
@@ -3005,12 +3039,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
       Future<void> runWorker(int workerIdx) async {
         final InAppWebViewController ctrl = workerControllers[workerIdx];
-        final Future<void> Function() reloadWorkerPage =
+        final Future<void> Function({bool hardReset}) reloadWorkerPage =
             workerLoaders[workerIdx];
         bool workerNeedReload = true;
         bool workerNeedSource = true;
 
         while (mounted && _isRunning && !hitLimitOrAuth) {
+          if (workerIdx > 0 && downshiftedToSingle) break;
           if (nextQueuePos >= indicesToRun.length) break;
           final int i = indicesToRun[nextQueuePos++];
 
@@ -3045,7 +3080,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               if (workerNeedReload) {
                 updateActiveStatus(
                     'Đang tải trang aifaceswap.io cho ảnh ${i + 1}/${_targets.length}...');
-                await reloadWorkerPage();
+                await reloadWorkerPage(hardReset: attempt > 0);
                 if (!mounted || !_isRunning || hitLimitOrAuth) {
                   if (!hitLimitOrAuth) wasCancelledByUser = true;
                   break;
@@ -3191,14 +3226,25 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     break;
                   } else if (status == 'REQUEST_REPEATED' ||
                       status == 'OVERLOADED') {
-                    pollError =
-                        'Web tạm bận (${poll['message'] ?? 'request repeated'}) — đang chờ và thử lại...';
-                    submitCooldownUntil =
-                        DateTime.now().add(const Duration(seconds: 6));
+                    repeatedHits++;
+                    cleanStreak = 0;
+                    adaptiveGapMs = min(16000, adaptiveGapMs + 3000);
+                    submitCooldownUntil = DateTime.now()
+                        .add(Duration(milliseconds: adaptiveGapMs + 1500));
+                    if (workerCount > 1 &&
+                        repeatedHits >= 2 &&
+                        !downshiftedToSingle) {
+                      downshiftedToSingle = true;
+                      pollError =
+                          'Web đang giới hạn tần suất (request repeated) — tự chuyển về 1 luồng ổn định & thử lại...';
+                    } else {
+                      pollError =
+                          'Web tạm bận (${poll['message'] ?? 'request repeated'}) — giãn nhịp ${(adaptiveGapMs / 1000).round()}s & thử lại...';
+                    }
                     workerNeedReload = true;
                     workerNeedSource = true;
                     shouldRetry = true;
-                    customDelaySec = attempt == 0 ? 6 : 10;
+                    customDelaySec = max(6, (adaptiveGapMs / 1000).round());
                     break;
                   } else if (status == 'SWAL' || status == 'ERROR') {
                     pollError =
@@ -3244,6 +3290,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 }
 
                 if (resultImgUrl != null) {
+                  cleanStreak++;
+                  if (cleanStreak >= 2 && adaptiveGapMs > baseGapMs) {
+                    adaptiveGapMs = max(baseGapMs, adaptiveGapMs - 1500);
+                    cleanStreak = 0;
+                  }
                   // aifaceswap.io dùng token/Turnstile 1 lần — luôn tải lại trang cho ảnh kế tiếp
                   workerNeedReload = true;
                   workerNeedSource = true;
@@ -6867,7 +6918,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
 
 class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   static const List<int> _limitOptions = [20, 50, 100, 200, 0];
-  static const List<int> _concurrencyOptions = [1, 2, 3];
+  static const List<int> _concurrencyOptions = [1, 2];
 
   late int _maxBatchLimit;
   late int _concurrency;
@@ -6881,7 +6932,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   void initState() {
     super.initState();
     _maxBatchLimit = widget.maxBatchLimit;
-    _concurrency = widget.concurrency;
+    _concurrency = widget.concurrency.clamp(1, 2);
     _autoRetry = widget.autoRetry;
     _keepScreenOn = widget.keepScreenOn;
     _notifyOnDone = widget.notifyOnDone;
@@ -6974,7 +7025,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
               ),
               const SizedBox(height: 12),
               const Text(
-                'Số ảnh xử lý cùng lúc (song song)',
+                'Số ảnh xử lý cùng lúc (tối đa 2)',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 8),
@@ -6983,8 +7034,8 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                 runSpacing: 6,
                 children: _concurrencyOptions.map((opt) {
                   final label = opt == 1
-                      ? '1 ảnh (ổn định)'
-                      : '$opt ảnh cùng lúc';
+                      ? '1 ảnh (ổn định nhất)'
+                      : '2 ảnh cùng lúc (tự hạ về 1 nếu web bận)';
                   return ChoiceChip(
                     label: Text(label),
                     selected: _concurrency == opt,

@@ -88,7 +88,7 @@ async function idbDelete(storeName, key) {
 const localState = {
   prefs: {
     maxBatchLimit: 100,
-    concurrency: 3,
+    concurrency: 1,
     autoRetry: true,
     keepScreenOn: true,
     notifyOnDone: true,
@@ -1224,7 +1224,7 @@ function renderSettingsModal(st) {
   document.querySelectorAll('#limit-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.limit) === Number(prefs.maxBatchLimit));
   });
-  const activeConc = Number(prefs.concurrency || 3);
+  const activeConc = Math.max(1, Math.min(2, Number(prefs.concurrency || 1)));
   document.querySelectorAll('#concurrency-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.concurrency) === activeConc);
   });
@@ -1334,12 +1334,12 @@ function showAccMsg(msg) {
 // ===========================================================================
 // UNIFIED ACTIONS (Standalone vs Local Server)
 // ===========================================================================
-async function compressImageFile(file, maxDim = 1600, quality = 0.88) {
+async function compressImageFile(file, maxDim = 1280, quality = 0.82) {
   if (!file || !file.type || !file.type.startsWith('image/')) return file;
   try {
     const bitmap = await createImageBitmap(file);
     let { width, height } = bitmap;
-    if (width <= maxDim && height <= maxDim && file.size <= 900 * 1024) {
+    if (width <= maxDim && height <= maxDim && file.size <= 280 * 1024) {
       bitmap.close();
       return file;
     }
