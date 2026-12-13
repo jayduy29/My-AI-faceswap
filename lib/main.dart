@@ -1110,20 +1110,34 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   }
 
   Future<void> _waitForSwapPageReady(InAppWebViewController ctrl) async {
-    for (int k = 0; k < 36; k++) {
+    for (int k = 0; k < 40; k++) {
       if (!mounted) return;
       try {
         final dynamic ok = await ctrl
             .evaluateJavascript(
               source:
-                  "Boolean(window.MYGLOBAL && (document.querySelector('#sourceImage input[type=\"file\"]') || document.querySelectorAll('#faceswap input[type=\"file\"]').length >= 2))",
+                  "Boolean(window.MYGLOBAL && window.MYGLOBAL.verify_axios && window.MYUtils && window.CryptoJS && window.crypto && window.crypto.subtle && typeof window.crypto.subtle.signx === 'function' && (document.querySelector('#sourceImage input[type=\"file\"]') || document.querySelectorAll('#faceswap input[type=\"file\"]').length >= 2))",
             )
             .timeout(const Duration(seconds: 4));
         if (ok == true) break;
       } catch (_) {}
       await Future.delayed(const Duration(milliseconds: 250));
     }
-    await Future.delayed(const Duration(milliseconds: 500));
+    // Chờ Fingerprint2 (MYUtils.userFP) tính xong để tránh gửi fp rỗng gây HTTP 601/641/642 (page has expired)
+    for (int k = 0; k < 24; k++) {
+      if (!mounted) return;
+      try {
+        final dynamic fpOk = await ctrl
+            .evaluateJavascript(
+              source:
+                  "Boolean(window.MYUtils && window.MYUtils.userFP && window.MYUtils.userFP !== '817ddfb1-ea6c-4e07-b37d-3aa9281e4fb7')",
+            )
+            .timeout(const Duration(seconds: 3));
+        if (fpOk == true) break;
+      } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+    await Future.delayed(const Duration(milliseconds: 450));
   }
 
   Future<void> _loadFreshPage({bool hardReset = false}) async {
@@ -1139,6 +1153,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
             });
             window.__fsLastCreditConfirmAt = 0;
+            window.__fsOldPageStamp = 1;
           } catch (_) {}
         })();
       """)
@@ -1166,6 +1181,29 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     } catch (_) {
       // Hết timeout onLoadStop vẫn thử chờ DOM mount bên dưới
     }
+
+    // Xác minh trang thật sự đã điều hướng mới (nếu vẫn còn stamp cũ thì ép reset qua about:blank)
+    bool stillStale = false;
+    try {
+      final dynamic stamp = await _webController!
+          .evaluateJavascript(source: "window.__fsOldPageStamp === 1")
+          .timeout(const Duration(seconds: 3));
+      stillStale = stamp == true;
+    } catch (_) {}
+    if (stillStale) {
+      try {
+        await _webController!
+            .loadUrl(urlRequest: URLRequest(url: WebUri('about:blank')))
+            .timeout(const Duration(seconds: 4));
+        await Future.delayed(const Duration(milliseconds: 250));
+        _pageLoadCompleter = Completer<void>();
+        await _webController!
+            .loadUrl(urlRequest: URLRequest(url: WebUri(_targetUrl)))
+            .timeout(const Duration(seconds: 10));
+        await _pageLoadCompleter!.future.timeout(const Duration(seconds: 18));
+      } catch (_) {}
+    }
+
     await _waitForSwapPageReady(_webController!);
   }
 
@@ -2445,6 +2483,20 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           return JSON.stringify({ ok: false, code: 'BUTTON_DISABLED', message: 'Nút Start đang bị khóa' });
         }
 
+        // Chờ Fingerprint2 + ký xác thực sẵn sàng để tránh gửi fp rỗng gây lỗi 601/641/642 (page has expired)
+        for (let k = 0; k < 20; k++) {
+          const fpReady = Boolean(
+            window.MYUtils &&
+            window.MYUtils.userFP &&
+            window.MYUtils.userFP !== '817ddfb1-ea6c-4e07-b37d-3aa9281e4fb7' &&
+            window.crypto &&
+            window.crypto.subtle &&
+            typeof window.crypto.subtle.signx === 'function'
+          );
+          if (fpReady) break;
+          await sleep(200);
+        }
+
         // Xóa các thông báo toast lỗi cũ còn sót trên DOM trước khi bấm Start
         document.querySelectorAll('.el-message').forEach((m) => m.remove());
         window.__fsLastCreditConfirmAt = 0;
@@ -2629,7 +2681,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           }
           const transient = classifyTransient(combined);
           if (transient) {
-            if (confirmBtn) confirmBtn.click();
+            // Không bấm OK trên popup PAGE_EXPIRED vì site sẽ gọi window.location.reload() nền,
+            // dễ đụng độ với _loadFreshPage() của chúng ta gây "Request aborted" ở ảnh kế tiếp.
+            if (confirmBtn && transient !== 'PAGE_EXPIRED') confirmBtn.click();
             return JSON.stringify({ status: transient, message: combined });
           }
           return JSON.stringify({ status: 'SWAL', message: combined });
@@ -3001,6 +3055,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
                       });
                       window.__fsLastCreditConfirmAt = 0;
+                      window.__fsOldPageStamp = 1;
                     } catch (_) {}
                   })();
                 """)
@@ -3027,6 +3082,30 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               try {
                 await loadDone.future.timeout(const Duration(seconds: 18));
               } catch (_) {}
+
+              bool stillStale = false;
+              try {
+                final dynamic stamp = await ctrl
+                    .evaluateJavascript(source: "window.__fsOldPageStamp === 1")
+                    .timeout(const Duration(seconds: 3));
+                stillStale = stamp == true;
+              } catch (_) {}
+              if (stillStale) {
+                try {
+                  await ctrl
+                      .loadUrl(
+                          urlRequest: URLRequest(url: WebUri('about:blank')))
+                      .timeout(const Duration(seconds: 4));
+                  await Future.delayed(const Duration(milliseconds: 250));
+                  final Completer<void> retryDone = Completer<void>();
+                  _extraLoadCompleters[slot] = retryDone;
+                  await ctrl
+                      .loadUrl(urlRequest: URLRequest(url: WebUri(_targetUrl)))
+                      .timeout(const Duration(seconds: 10));
+                  await retryDone.future.timeout(const Duration(seconds: 18));
+                } catch (_) {}
+              }
+
               await _waitForSwapPageReady(ctrl);
             });
           } catch (_) {
@@ -3064,6 +3143,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         final Future<void> Function({bool hardReset}) reloadWorkerPage =
             workerLoaders[workerIdx];
         bool workerNeedReload = true;
+        bool workerNeedHardReset = false;
         bool workerNeedSource = true;
 
         while (mounted && _isRunning && !hitLimitOrAuth) {
@@ -3100,9 +3180,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           final _QueuedSwapTask task = taskQueue.removeAt(readyPos);
           final int i = task.idx;
           final DateTime itemStart = DateTime.now();
-          final bool isRetryPass = task.retries > 0 || task.expiredRetries > 0;
-          final String labelPrefix = task.retries > 0
-              ? 'Quay lại thử ảnh ${i + 1}/${_targets.length} (lần ${task.retries + 1}/${maxRetries + 1})'
+          final int totalRetriesSoFar = task.retries + task.expiredRetries;
+          final bool isRetryPass = totalRetriesSoFar > 0;
+          final String labelPrefix = totalRetriesSoFar > 0
+              ? 'Quay lại thử ảnh ${i + 1}/${_targets.length} (lần ${totalRetriesSoFar + 1})'
               : 'ảnh ${i + 1}/${_targets.length}';
 
           bool itemDispatched = false;
@@ -3117,10 +3198,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             setState(() {
               _targets[i].status = ItemStatus.processing;
               _targets[i].errorMessage = null;
-              _targets[i].retryCount = task.retries;
+              _targets[i].retryCount = totalRetriesSoFar;
             });
           }
-          updateActiveStatus(task.retries > 0
+          updateActiveStatus(totalRetriesSoFar > 0
               ? 'Đang ${labelPrefix.toLowerCase()}...'
               : 'Đang chuẩn bị ảnh ${i + 1}/${_targets.length}...');
 
@@ -3128,9 +3209,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             if (workerNeedReload) {
               updateActiveStatus(
                   'Đang tải trang aifaceswap.io cho $labelPrefix...');
-              await reloadWorkerPage(hardReset: isRetryPass);
+              await reloadWorkerPage(hardReset: isRetryPass || workerNeedHardReset);
               if (mounted && _isRunning && !hitLimitOrAuth) {
                 workerNeedReload = false;
+                workerNeedHardReset = false;
                 workerNeedSource = true;
               }
             }
@@ -3171,6 +3253,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       attemptError =
                           '$errCode: ${startRes['message'] ?? 'Không rõ lỗi'}';
                       workerNeedReload = true;
+                      workerNeedHardReset = true;
                       shouldRetry = true;
                       customDelaySec = 5;
                     }
@@ -3205,6 +3288,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         if (consecutiveTimeouts >= 3) {
                           pollError = 'WebView tạm không phản hồi';
                           workerNeedReload = true;
+                          workerNeedHardReset = true;
                           workerNeedSource = true;
                           shouldRetry = true;
                           customDelaySec = 5;
@@ -3223,6 +3307,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         }
                         if (switched) {
                           workerNeedReload = true;
+                          workerNeedHardReset = true;
                           workerNeedSource = true;
                           instantRequeue = true;
                           break;
@@ -3257,6 +3342,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       } else if (status == 'PAGE_EXPIRED') {
                         pollError = 'Phiên trang đã hết hạn (page has expired)';
                         workerNeedReload = true;
+                        workerNeedHardReset = true;
                         workerNeedSource = true;
                         shouldRetry = true;
                         customDelaySec = 4;
@@ -3282,6 +3368,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                               'Web tạm bận (${poll['message'] ?? 'request repeated'})';
                         }
                         workerNeedReload = true;
+                        workerNeedHardReset = true;
                         workerNeedSource = true;
                         shouldRetry = true;
                         customDelaySec =
@@ -3291,6 +3378,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         pollError =
                             (poll['message'] ?? 'Lỗi từ trang web').toString();
                         workerNeedReload = true;
+                        workerNeedHardReset = true;
                         if (!isPermanentImageError(pollError)) {
                           shouldRetry = true;
                           customDelaySec = 6;
@@ -3348,6 +3436,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         attemptError =
                             'Quá thời gian chờ (120s) ở ảnh ${i + 1}';
                         workerNeedReload = true;
+                        workerNeedHardReset = true;
                         shouldRetry = true;
                         customDelaySec = 6;
                       }
@@ -3362,6 +3451,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             if (mounted && _isRunning && !hitLimitOrAuth) {
               attemptError = 'Lỗi ngoại lệ: $e';
               workerNeedReload = true;
+              workerNeedHardReset = true;
               shouldRetry = true;
               customDelaySec = 6;
             }
@@ -3424,8 +3514,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             if (mounted) {
               setState(() {
                 _targets[i].status = ItemStatus.waiting;
-                _targets[i].retryCount = nextRetries;
-                _targets[i].errorMessage = null;
+                _targets[i].retryCount = nextRetries + nextExpired;
+                _targets[i].errorMessage = attemptError;
               });
             }
             final bool hasOtherReady = taskQueue
@@ -3695,12 +3785,18 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         ),
       );
     } else if (item.errorMessage != null) {
+      final bool isDeferredRetry =
+          item.status == ItemStatus.waiting && item.retryCount > 0;
       showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
           backgroundColor: const Color(0xFF1A1D24),
-          title: Text('Chi tiết lỗi ảnh #${index + 1}'),
-          content: Text(item.errorMessage!),
+          title: Text(isDeferredRetry
+              ? 'Ảnh #${index + 1} đang chờ thử lại (lần ${item.retryCount})'
+              : 'Chi tiết lỗi ảnh #${index + 1}'),
+          content: Text(isDeferredRetry
+              ? 'Lần thử trước tạm gặp: ${item.errorMessage!}\n\nHệ thống sẽ tự quay lại xử lý ảnh này sau các ảnh kế tiếp.'
+              : item.errorMessage!),
           actions: [
             TextButton(
               onPressed: () => Navigator.of(ctx).pop(),

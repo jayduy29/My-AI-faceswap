@@ -292,6 +292,18 @@
         (b.innerText || '').toLowerCase().includes('swap')
       );
       if (!btn || btn.disabled) return { ok: false, code: 'NO_BUTTON', message: 'Nút Start chưa sẵn sàng' };
+      for (let k = 0; k < 20; k++) {
+        const fpReady = Boolean(
+          window.MYUtils &&
+            window.MYUtils.userFP &&
+            window.MYUtils.userFP !== '817ddfb1-ea6c-4e07-b37d-3aa9281e4fb7' &&
+            window.crypto &&
+            window.crypto.subtle &&
+            typeof window.crypto.subtle.signx === 'function'
+        );
+        if (fpReady) break;
+        await sleep(200);
+      }
       document.querySelectorAll('.el-message').forEach((m) => m.remove());
       window.__fsLastCreditConfirmAt = 0;
       btn.click();
@@ -339,7 +351,7 @@
           return { status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN' };
         const transient = classifyTransient(text);
         if (transient) {
-          if (confirmBtn) confirmBtn.click();
+          if (confirmBtn && transient !== 'PAGE_EXPIRED') confirmBtn.click();
           return { status: transient, message: text };
         }
         return { status: 'ERROR', message: text };

@@ -385,6 +385,7 @@ async function loadFreshPage(targetPage = null, { hardReset = false } = {}) {
         if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
       });
       window.__fsLastCreditConfirmAt = 0;
+      window.__fsOldPageStamp = 1;
     });
   } catch (_) {}
 
@@ -395,19 +396,52 @@ async function loadFreshPage(targetPage = null, { hardReset = false } = {}) {
   }
 
   // Dùng domcontentloaded thay vì load để không bị kẹt 25s chờ ảnh/video trang trí trên Render Free
+  let navOk = false;
   try {
-    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 20000 });
+    navOk = true;
   } catch (_) {}
+
+  // Xác minh trang thật sự vừa tải mới (tránh kẹt lại DOM cũ mang token đã hết hạn khi goto lỗi/timeout)
+  const stillStale = await page
+    .evaluate(() => window.__fsOldPageStamp === 1)
+    .catch(() => !navOk);
+  if (stillStale) {
+    try {
+      await page.goto('about:blank', { waitUntil: 'commit', timeout: 5000 });
+      await page.goto(TARGET_URL, { waitUntil: 'domcontentloaded', timeout: 22000 });
+    } catch (_) {}
+  }
 
   await page
     .waitForFunction(
       () =>
         Boolean(
           window.MYGLOBAL &&
+            window.MYGLOBAL.verify_axios &&
+            window.MYUtils &&
+            window.CryptoJS &&
+            window.crypto &&
+            window.crypto.subtle &&
+            typeof window.crypto.subtle.signx === 'function' &&
             (document.querySelector('#sourceImage input[type="file"]') ||
               document.querySelectorAll('#faceswap input[type="file"]').length >= 2)
         ),
-      { timeout: 14000 }
+      { timeout: 15000 }
+    )
+    .catch(() => {});
+
+  // Đợi Fingerprint2 (MYUtils.userFP) tính xong trước khi cho bấm Start — nếu bấm khi fp còn rỗng,
+  // aifaceswap.io sẽ trả về HTTP 601/641/642 ("The page has expired")!
+  await page
+    .waitForFunction(
+      () =>
+        Boolean(
+          window.MYUtils &&
+            window.MYUtils.userFP &&
+            window.MYUtils.userFP !== '817ddfb1-ea6c-4e07-b37d-3aa9281e4fb7'
+        ),
+      { timeout: 6000 }
     )
     .catch(() => {});
 
@@ -1128,6 +1162,19 @@ async function clickStartSwap(page, prevUrl) {
     if (startBtn.disabled || startBtn.classList.contains('is-disabled')) {
       return { ok: false, code: 'BUTTON_DISABLED', message: 'Nút Start đang bị khóa' };
     }
+    // Chờ Fingerprint2 + ký xác thực sẵn sàng để tránh gửi fp rỗng gây lỗi 601/641/642 (page has expired)
+    for (let k = 0; k < 20; k++) {
+      const fpReady = Boolean(
+        window.MYUtils &&
+          window.MYUtils.userFP &&
+          window.MYUtils.userFP !== '817ddfb1-ea6c-4e07-b37d-3aa9281e4fb7' &&
+          window.crypto &&
+          window.crypto.subtle &&
+          typeof window.crypto.subtle.signx === 'function'
+      );
+      if (fpReady) break;
+      await sleep(200);
+    }
     // Xóa các thông báo toast lỗi cũ còn sót trên DOM trước khi bấm Start
     document.querySelectorAll('.el-message').forEach((m) => m.remove());
     window.__fsLastCreditConfirmAt = 0;
@@ -1226,7 +1273,9 @@ async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
             }
             const transient = classifyTransient(combined);
             if (transient) {
-              if (confirmBtn) confirmBtn.click();
+              // Không bấm OK trên popup PAGE_EXPIRED vì site sẽ gọi window.location.reload() nền,
+              // dễ đụng độ với loadFreshPage() của chúng ta gây "Request aborted" ở ảnh kế tiếp.
+              if (confirmBtn && transient !== 'PAGE_EXPIRED') confirmBtn.click();
               return { status: transient, message: combined };
             }
             return { status: 'SWAL', message: combined };
@@ -1648,6 +1697,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
 
     const runWorker = async (workerIdx, page) => {
       let needPageReload = true;
+      let needHardReset = false;
       let needSourceUpload = true;
 
       while (!cancelRequested && !hitLimitOrAuth) {
@@ -1676,10 +1726,11 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
         const [task] = taskQueue.splice(readyPos, 1);
         const i = task.idx;
         const itemStart = Date.now();
-        const isRetryPass = task.retries > 0 || task.expiredRetries > 0;
+        const totalRetriesSoFar = task.retries + task.expiredRetries;
+        const isRetryPass = totalRetriesSoFar > 0;
         const labelPrefix =
-          task.retries > 0
-            ? `Quay lại thử ảnh ${i + 1}/${targets.length} (lần ${task.retries + 1}/${maxRetries + 1})`
+          totalRetriesSoFar > 0
+            ? `Quay lại thử ảnh ${i + 1}/${targets.length} (lần ${totalRetriesSoFar + 1})`
             : `ảnh ${i + 1}/${targets.length}`;
 
         let itemDispatched = false;
@@ -1692,9 +1743,9 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
         activeItems.add(i);
         targets[i].status = 'processing';
         targets[i].errorMessage = null;
-        targets[i].retryCount = task.retries;
+        targets[i].retryCount = totalRetriesSoFar;
         updateActiveStatus(
-          task.retries > 0
+          totalRetriesSoFar > 0
             ? `Đang ${labelPrefix.toLowerCase()}...`
             : `Đang chuẩn bị ảnh ${i + 1}/${targets.length}...`
         );
@@ -1702,9 +1753,10 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
         try {
           if (needPageReload) {
             updateActiveStatus(`Đang tải trang aifaceswap.io cho ${labelPrefix}...`);
-            await loadFreshPage(page, { hardReset: isRetryPass });
+            await loadFreshPage(page, { hardReset: isRetryPass || needHardReset });
             if (!cancelRequested && !hitLimitOrAuth) {
               needPageReload = false;
+              needHardReset = false;
               needSourceUpload = true;
             }
           }
@@ -1723,6 +1775,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
               if (!prepRes.ok) {
                 attemptError = `${prepRes.code || 'ERR'}: ${prepRes.message || 'Không rõ lỗi'}`;
                 needPageReload = true;
+                needHardReset = true;
                 shouldRetry = true;
                 customDelaySec = 5;
               } else {
@@ -1733,6 +1786,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                   if (!startRes.ok) {
                     attemptError = `${startRes.code || 'ERR'}: ${startRes.message || 'Không rõ lỗi'}`;
                     needPageReload = true;
+                    needHardReset = true;
                     shouldRetry = true;
                     customDelaySec = 5;
                   } else {
@@ -1756,6 +1810,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                         if (consecutiveTimeouts >= 3) {
                           pollError = 'Tab trình duyệt tạm không phản hồi';
                           needPageReload = true;
+                          needHardReset = true;
                           needSourceUpload = true;
                           shouldRetry = true;
                           customDelaySec = 5;
@@ -1770,6 +1825,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                         if (cancelRequested) break;
                         if (switched) {
                           needPageReload = true;
+                          needHardReset = true;
                           needSourceUpload = true;
                           instantRequeue = true;
                           break;
@@ -1796,6 +1852,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                       } else if (st === 'PAGE_EXPIRED') {
                         pollError = 'Phiên trang đã hết hạn (page has expired)';
                         needPageReload = true;
+                        needHardReset = true;
                         needSourceUpload = true;
                         shouldRetry = true;
                         customDelaySec = 4;
@@ -1816,6 +1873,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                           pollError = `Web tạm bận (${poll.message || 'request repeated'})`;
                         }
                         needPageReload = true;
+                        needHardReset = true;
                         needSourceUpload = true;
                         shouldRetry = true;
                         customDelaySec = Math.max(8, Math.round(adaptiveGapMs / 1000) + 2);
@@ -1823,6 +1881,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                       } else if (st === 'SWAL' || st === 'ERROR') {
                         pollError = String(poll.message || 'Lỗi từ trang web');
                         needPageReload = true;
+                        needHardReset = true;
                         if (!isPermanentImageError(pollError)) {
                           shouldRetry = true;
                           customDelaySec = 6;
@@ -1863,6 +1922,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                       } else if (!instantRequeue) {
                         attemptError = `Quá thời gian chờ (120s) ở ảnh ${i + 1}`;
                         needPageReload = true;
+                        needHardReset = true;
                         shouldRetry = true;
                         customDelaySec = 6;
                       }
@@ -1878,6 +1938,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
           if (!cancelRequested && !hitLimitOrAuth) {
             attemptError = `Lỗi ngoại lệ: ${e.message}`;
             needPageReload = true;
+            needHardReset = true;
             shouldRetry = true;
             customDelaySec = 6;
           }
@@ -1921,8 +1982,8 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
             readyAt: Date.now() + delaySec * 1000,
           });
           targets[i].status = 'waiting';
-          targets[i].retryCount = nextRetries;
-          targets[i].errorMessage = null;
+          targets[i].retryCount = nextRetries + nextExpired;
+          targets[i].errorMessage = attemptError || null;
           const hasOtherReady = taskQueue.some((t) => t.idx !== i && t.readyAt <= Date.now());
           updateActiveStatus(
             hasOtherReady
@@ -2160,6 +2221,9 @@ app.post('/api/targets', upload.array('targets'), (req, res) => {
 app.delete('/api/targets/:id', (req, res) => {
   if (isRunning) return res.status(409).json({ error: 'Đang chạy batch' });
   targets = targets.filter((t) => t.id !== req.params.id);
+  runTotalCount = 0;
+  runProcessedCount = 0;
+  itemDurationMs = [];
   if (targets.length === 0) {
     statusLog = 'Sẵn sàng';
   }

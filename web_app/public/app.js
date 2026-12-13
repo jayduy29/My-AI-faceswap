@@ -789,6 +789,7 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
           taskQueue.push({ idx: i, retries: nextRetries, readyAt: Date.now() + 6000 });
           localState.targets[i].status = 'waiting';
           localState.targets[i].retryCount = nextRetries;
+          localState.targets[i].errorMessage = startErr;
           localState.statusLog = `Ảnh #${i + 1} tạm lỗi (${startErr}) — qua ảnh tiếp theo, sẽ quay lại thử sau...`;
           emitLocalState();
           continue;
@@ -896,6 +897,7 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
         });
         localState.targets[i].status = 'waiting';
         localState.targets[i].retryCount = nextRetries;
+        localState.targets[i].errorMessage = finalErr;
         localState.statusLog = `Ảnh #${i + 1} tạm lỗi (${finalErr}) — qua ảnh tiếp theo, sẽ quay lại thử sau ~${delaySec}s...`;
         emitLocalState();
         continue;
@@ -1220,6 +1222,9 @@ function renderState(st) {
           ov.innerHTML = '<span style="font-size:18px">⚠</span><span>Lỗi</span>';
         } else if (retries > 0) {
           ov.innerHTML = `<span style="font-size:16px">🔄</span><span>Chờ thử (${retries})</span>`;
+          if (t.errorMessage) {
+            card.title = `Lần trước tạm lỗi: ${t.errorMessage}`;
+          }
         } else {
           ov.innerHTML = '<span style="font-size:15px;opacity:.75">🕒</span><span>Chờ</span>';
         }
@@ -1231,6 +1236,13 @@ function renderState(st) {
               `Chi tiết lỗi ảnh #${idx + 1}`,
               t.errorMessage || 'Lỗi không xác định khi xử lý ảnh.',
               Boolean(!st.isRunning && st.sourceFace)
+            );
+        } else if (t.status === 'waiting' && retries > 0 && t.errorMessage) {
+          card.onclick = () =>
+            showErrorDetailModal(
+              `Ảnh #${idx + 1} đang chờ thử lại (lần ${retries})`,
+              `Lần thử trước tạm gặp: ${t.errorMessage}\n\nHệ thống sẽ tự quay lại xử lý ảnh này sau các ảnh kế tiếp.`,
+              false
             );
         } else if (t.originalUrl) {
           card.onclick = () =>
