@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -234,9 +235,54 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   static const MethodChannel _galleryChannel =
       MethodChannel('com.jayduy.faceswap/gallery');
 
+  // Cô lập key currentTaskStatus trong localStorage theo từng WebView riêng biệt
+  // để 3 luồng xử lý song song không ghi đè trạng thái task của nhau (vẫn dùng chung đăng nhập & credits).
+  static const String _tabTaskIsolationScript = r"""
+    (function() {
+      if (window.__FS_TASK_ISOLATED__) return;
+      window.__FS_TASK_ISOLATED__ = true;
+      const mem = new Map();
+      const isTaskKey = (k) => {
+        const s = String(k || '').toLowerCase();
+        return s.includes('currenttaskstatus') || s.includes('taskstatus');
+      };
+      try {
+        const proto = Storage.prototype;
+        const origGet = proto.getItem;
+        const origSet = proto.setItem;
+        const origRemove = proto.removeItem;
+        proto.getItem = function(key) {
+          if (this === window.localStorage && isTaskKey(key)) {
+            return mem.has(String(key)) ? mem.get(String(key)) : null;
+          }
+          return origGet.call(this, key);
+        };
+        proto.setItem = function(key, val) {
+          if (this === window.localStorage && isTaskKey(key)) {
+            mem.set(String(key), String(val));
+            return;
+          }
+          return origSet.call(this, key, val);
+        };
+        proto.removeItem = function(key) {
+          if (this === window.localStorage && isTaskKey(key)) {
+            mem.delete(String(key));
+            return;
+          }
+          return origRemove.call(this, key);
+        };
+      } catch (_) {}
+    })();
+  """;
+
   final ImagePicker _picker = ImagePicker();
   InAppWebViewController? _webController;
   Completer<void>? _pageLoadCompleter;
+  int _extraWorkerCount = 0;
+  final Map<int, InAppWebViewController> _extraControllers = {};
+  final Map<int, Completer<InAppWebViewController>> _extraCreatedCompleters =
+      {};
+  final Map<int, Completer<void>> _extraLoadCompleters = {};
 
   File? _sourceFace;
   List<BatchItem> _targets = [];
@@ -1047,33 +1093,55 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     return secs == 0 ? 'Còn ~${mins}p' : 'Còn ~${mins}p ${secs}s';
   }
 
+  Future<void> _waitForSwapPageReady(InAppWebViewController ctrl) async {
+    for (int k = 0; k < 28; k++) {
+      if (!mounted) return;
+      try {
+        final dynamic ok = await ctrl
+            .evaluateJavascript(
+              source:
+                  "Boolean(window.MYGLOBAL && document.querySelector('#faceswap'))",
+            )
+            .timeout(const Duration(seconds: 4));
+        if (ok == true) break;
+      } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 350));
+    }
+    await Future.delayed(const Duration(milliseconds: 1000));
+  }
+
   Future<void> _loadFreshPage() async {
     if (_webController == null) return;
 
     // Xóa trạng thái task treo cũ trong localStorage (nếu có) trước khi tải lại
     try {
-      await _webController!.evaluateJavascript(source: """
+      await _webController!
+          .evaluateJavascript(source: """
         (function() {
           try {
             Object.keys(localStorage).forEach(function(k) {
               if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
             });
+            window.__fsLastCreditConfirmAt = 0;
           } catch (_) {}
         })();
-      """);
+      """)
+          .timeout(const Duration(seconds: 5));
     } catch (_) {}
 
     _pageLoadCompleter = Completer<void>();
-    await _webController!.loadUrl(
-      urlRequest: URLRequest(url: WebUri(_targetUrl)),
-    );
+    try {
+      await _webController!
+          .loadUrl(urlRequest: URLRequest(url: WebUri(_targetUrl)))
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {}
 
     try {
-      await _pageLoadCompleter!.future.timeout(const Duration(seconds: 20));
+      await _pageLoadCompleter!.future.timeout(const Duration(seconds: 22));
     } catch (_) {
       // Hết timeout onLoadStop vẫn thử chờ DOM mount bên dưới
     }
-    await Future.delayed(const Duration(milliseconds: 1200));
+    await _waitForSwapPageReady(_webController!);
   }
 
   static const String _accountJsHelpers = r"""
@@ -2368,24 +2436,48 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
     final InAppWebViewController? activeCtrl = controller ?? _webController;
     if (activeCtrl == null) {
-      return {'ok': false, 'code': 'NO_CONTROLLER', 'message': 'WebView chưa sẵn sàng'};
+      return {
+        'ok': false,
+        'code': 'NO_CONTROLLER',
+        'message': 'WebView chưa sẵn sàng'
+      };
     }
-    final CallAsyncJavaScriptResult? res =
-        await activeCtrl.callAsyncJavaScript(
-      functionBody: jsBody,
-      arguments: {
-        'targetB64': targetB64,
-        'targetName': targetName,
-        'targetMime': targetMime,
-        'sourceB64': sourceB64,
-        'sourceName': sourceName,
-        'sourceMime': sourceMime,
-        'forceUploadSource': forceUploadSource,
-      },
-    );
+    CallAsyncJavaScriptResult? res;
+    try {
+      res = await activeCtrl
+          .callAsyncJavaScript(
+            functionBody: jsBody,
+            arguments: {
+              'targetB64': targetB64,
+              'targetName': targetName,
+              'targetMime': targetMime,
+              'sourceB64': sourceB64,
+              'sourceName': sourceName,
+              'sourceMime': sourceMime,
+              'forceUploadSource': forceUploadSource,
+            },
+          )
+          .timeout(const Duration(seconds: 35));
+    } on TimeoutException {
+      return {
+        'ok': false,
+        'code': 'JS_TIMEOUT',
+        'message': 'WebView không phản hồi khi nạp ảnh (timeout 35s)'
+      };
+    } catch (e) {
+      return {
+        'ok': false,
+        'code': 'BRIDGE_EXCEPTION',
+        'message': 'Lỗi gọi WebView: $e'
+      };
+    }
 
     if (res == null) {
-      return {'ok': false, 'code': 'NULL_RESULT', 'message': 'WebView không phản hồi'};
+      return {
+        'ok': false,
+        'code': 'NULL_RESULT',
+        'message': 'WebView không phản hồi'
+      };
     }
     if (res.error != null) {
       return {'ok': false, 'code': 'BRIDGE_ERROR', 'message': res.error!};
@@ -2414,7 +2506,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     }
     final String safePrevUrl = jsonEncode(prevUrl);
     final String safeAutoConfirm = autoConfirmCredits ? 'true' : 'false';
-    final dynamic raw = await activeCtrl.evaluateJavascript(source: """
+    dynamic raw;
+    try {
+      raw = await activeCtrl
+          .evaluateJavascript(source: """
       (function() {
         const prevUrl = $safePrevUrl;
         const autoConfirmCredits = $safeAutoConfirm;
@@ -2443,6 +2538,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             lower.includes('too many request') ||
             lower.includes('frequently') ||
             lower.includes('please wait') ||
+            lower.includes('in progress') ||
+            lower.includes('already running') ||
             lower.includes('busy') ||
             lower.includes('overloaded') ||
             lower.includes('try again later')
@@ -2513,16 +2610,32 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           return JSON.stringify({ status: 'SWAL', message: combined });
         }
 
-        // 2. Kiểm tra thông báo lỗi nổi của ElementPlus
-        const errToast = document.querySelector('.el-message--error .el-message__content');
-        if (errToast && isVisible(errToast.closest('.el-message'))) {
-          const msg = (errToast.innerText || '').trim();
-          if (msg) {
-            const transient = classifyTransient(msg);
-            if (transient) {
-              errToast.closest('.el-message')?.remove();
-              return JSON.stringify({ status: transient, message: msg });
-            }
+        // 2. Kiểm tra tất cả thông báo nổi của ElementPlus (error + warning + info)
+        const allToasts = document.querySelectorAll('.el-message');
+        for (const toastEl of allToasts) {
+          if (!isVisible(toastEl)) continue;
+          const contentEl = toastEl.querySelector('.el-message__content') || toastEl;
+          const msg = (contentEl.innerText || '').trim();
+          if (!msg) continue;
+          const lowerMsg = msg.toLowerCase();
+          const isErrOrWarn =
+            toastEl.classList.contains('el-message--error') ||
+            toastEl.classList.contains('el-message--warning');
+          const transient = classifyTransient(msg);
+          if (transient) {
+            toastEl.remove();
+            return JSON.stringify({ status: transient, message: msg });
+          }
+          if (lowerMsg.includes('insufficient') || lowerMsg.includes('out of credit')) {
+            toastEl.remove();
+            return JSON.stringify({ status: 'OUT_OF_CREDITS', message: msg });
+          }
+          if (lowerMsg.includes('sign in') || lowerMsg.includes('please login')) {
+            toastEl.remove();
+            return JSON.stringify({ status: 'NEED_LOGIN', message: msg });
+          }
+          if (isErrOrWarn) {
+            toastEl.remove();
             return JSON.stringify({ status: 'ERROR', message: msg });
           }
         }
@@ -2573,7 +2686,13 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           progress: progress
         });
       })();
-    """);
+    """)
+          .timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      return {'status': 'POLL_TIMEOUT', 'progress': ''};
+    } catch (_) {
+      return {'status': 'RUNNING', 'progress': ''};
+    }
 
     if (raw is String) {
       try {
@@ -2733,7 +2852,6 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       });
     }
 
-    final List<HeadlessInAppWebView> extraHeadless = [];
     String? limitMessage;
 
     try {
@@ -2756,9 +2874,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             l.contains('inappropriate');
       }
 
-      // Xếp hàng bấm Start giãn cách 3.5s giữa các luồng để AI xử lý song song 3 ảnh mà không bị "request repeated"
+      // Xếp hàng bấm Start giãn cách 3.5s (hoặc theo cooldown khi web báo bận) để không bị "request repeated"
       Future<void> submitChain = Future<void>.value();
       DateTime? lastSubmitAt;
+      DateTime? submitCooldownUntil;
       Future<T?> runInSubmitSlot<T>(Future<T> Function() fn) {
         final Completer<T?> out = Completer<T?>();
         submitChain = submitChain.then((_) async {
@@ -2766,12 +2885,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             out.complete(null);
             return;
           }
+          final DateTime now = DateTime.now();
+          int waitMs = 0;
           if (lastSubmitAt != null) {
-            final int elapsed =
-                DateTime.now().difference(lastSubmitAt!).inMilliseconds;
-            if (elapsed < 3500) {
-              await Future.delayed(Duration(milliseconds: 3500 - elapsed));
-            }
+            final int elapsed = now.difference(lastSubmitAt!).inMilliseconds;
+            if (elapsed < 3500) waitMs = max(waitMs, 3500 - elapsed);
+          }
+          if (submitCooldownUntil != null &&
+              submitCooldownUntil!.isAfter(now)) {
+            waitMs = max(
+                waitMs, submitCooldownUntil!.difference(now).inMilliseconds);
+          }
+          while (waitMs > 0 && mounted && _isRunning && !hitLimitOrAuth) {
+            final int step = min(waitMs, 400);
+            await Future.delayed(Duration(milliseconds: step));
+            waitMs -= step;
           }
           if (!mounted || !_isRunning || hitLimitOrAuth) {
             out.complete(null);
@@ -2800,73 +2928,66 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         return sharedSwitchFuture!;
       }
 
-      // Tạo danh sách các luồng WebView: luồng 0 dùng WebView chính, luồng 1..2 dùng HeadlessInAppWebView
+      // Tạo danh sách các luồng WebView thật gắn trong Stack (thay cho HeadlessInAppWebView hay bị treo JS trên Android)
       final List<Future<void> Function()> workerLoaders = [_loadFreshPage];
       final List<InAppWebViewController> workerControllers = [_webController!];
 
-      for (int w = 1; w < workerCount; w++) {
-        final Completer<InAppWebViewController> created =
-            Completer<InAppWebViewController>();
-        Completer<void>? workerLoadCompleter;
-        final headless = HeadlessInAppWebView(
-          initialUrlRequest: URLRequest(url: WebUri(_targetUrl)),
-          initialSettings: InAppWebViewSettings(
-            javaScriptEnabled: true,
-            domStorageEnabled: true,
-            thirdPartyCookiesEnabled: true,
-            userAgent: _mobileUserAgent,
-          ),
-          onWebViewCreated: (ctrl) {
-            if (!created.isCompleted) created.complete(ctrl);
-          },
-          onLoadStop: (_, __) {
-            if (workerLoadCompleter != null &&
-                !workerLoadCompleter!.isCompleted) {
-              workerLoadCompleter!.complete();
-            }
-          },
-          onReceivedError: (_, __, ___) {
-            if (workerLoadCompleter != null &&
-                !workerLoadCompleter!.isCompleted) {
-              workerLoadCompleter!.complete();
-            }
-          },
-        );
-        extraHeadless.add(headless);
-        await headless.run();
-        try {
-          final InAppWebViewController ctrl =
-              await created.future.timeout(const Duration(seconds: 12));
-          workerControllers.add(ctrl);
-          workerLoaders.add(() async {
-            try {
-              await ctrl.evaluateJavascript(source: """
-                (function() {
-                  try {
-                    Object.keys(localStorage).forEach(function(k) {
-                      if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
-                    });
-                  } catch (_) {}
-                })();
-              """);
-            } catch (_) {}
-            workerLoadCompleter = Completer<void>();
-            await ctrl.loadUrl(
-              urlRequest: URLRequest(url: WebUri(_targetUrl)),
-            );
-            try {
-              await workerLoadCompleter!.future
-                  .timeout(const Duration(seconds: 20));
-            } catch (_) {}
-            await Future.delayed(const Duration(milliseconds: 1200));
-          });
-        } catch (_) {
-          // Nếu máy yếu không tạo kịp WebView phụ thì vẫn chạy tiếp với các luồng đã tạo
+      final int neededExtra = workerCount - 1;
+      if (neededExtra > 0 && mounted) {
+        _extraControllers.clear();
+        _extraCreatedCompleters.clear();
+        _extraLoadCompleters.clear();
+        for (int w = 1; w <= neededExtra; w++) {
+          _extraCreatedCompleters[w] = Completer<InAppWebViewController>();
+        }
+        setState(() {
+          _extraWorkerCount = neededExtra;
+        });
+
+        for (int w = 1; w <= neededExtra; w++) {
+          try {
+            final InAppWebViewController ctrl = await _extraCreatedCompleters[w]!
+                .future
+                .timeout(const Duration(seconds: 12));
+            final int slot = w;
+            workerControllers.add(ctrl);
+            workerLoaders.add(() async {
+              try {
+                await ctrl
+                    .evaluateJavascript(source: """
+                  (function() {
+                    try {
+                      Object.keys(localStorage).forEach(function(k) {
+                        if (k.includes('currentTaskStatus')) localStorage.removeItem(k);
+                      });
+                      window.__fsLastCreditConfirmAt = 0;
+                    } catch (_) {}
+                  })();
+                """)
+                    .timeout(const Duration(seconds: 4));
+              } catch (_) {}
+
+              final Completer<void> loadDone = Completer<void>();
+              _extraLoadCompleters[slot] = loadDone;
+              try {
+                await ctrl
+                    .loadUrl(urlRequest: URLRequest(url: WebUri(_targetUrl)))
+                    .timeout(const Duration(seconds: 10));
+              } catch (_) {}
+              try {
+                await loadDone.future.timeout(const Duration(seconds: 22));
+              } catch (_) {}
+              await _waitForSwapPageReady(ctrl);
+            });
+          } catch (_) {
+            // Nếu máy yếu không tạo kịp WebView phụ thì vẫn chạy tiếp với các luồng đã tạo
+          }
         }
       }
 
       int nextQueuePos = 0;
       final Set<int> activeItems = {};
+      final Set<String> claimedResultUrls = {};
 
       void updateActiveStatus(String fallbackMsg) {
         if (!mounted) return;
@@ -2958,7 +3079,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 ),
               );
 
-              if (startRes == null || !mounted || !_isRunning || hitLimitOrAuth) {
+              if (startRes == null ||
+                  !mounted ||
+                  !_isRunning ||
+                  hitLimitOrAuth) {
                 if (!hitLimitOrAuth) wasCancelledByUser = true;
                 break;
               }
@@ -2984,6 +3108,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 String? resultImgUrl;
                 String? pollError;
                 bool sawTransition = prevUrl.isEmpty;
+                int consecutiveTimeouts = 0;
 
                 for (int sec = 0; sec < 120; sec++) {
                   await Future.delayed(const Duration(seconds: 1));
@@ -2998,6 +3123,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                     controller: ctrl,
                   );
                   final String status = (poll['status'] ?? 'RUNNING').toString();
+
+                  if (status == 'POLL_TIMEOUT') {
+                    consecutiveTimeouts++;
+                    if (consecutiveTimeouts >= 3) {
+                      pollError =
+                          'WebView tạm không phản hồi — đang tải lại trang...';
+                      workerNeedReload = true;
+                      workerNeedSource = true;
+                      shouldRetry = true;
+                      customDelaySec = 3;
+                      break;
+                    }
+                    continue;
+                  }
+                  consecutiveTimeouts = 0;
 
                   if (status == 'NEED_LOGIN' || status == 'OUT_OF_CREDITS') {
                     final bool switched = await trySharedAccountSwitch();
@@ -3053,6 +3193,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       status == 'OVERLOADED') {
                     pollError =
                         'Web tạm bận (${poll['message'] ?? 'request repeated'}) — đang chờ và thử lại...';
+                    submitCooldownUntil =
+                        DateTime.now().add(const Duration(seconds: 6));
                     workerNeedReload = true;
                     workerNeedSource = true;
                     shouldRetry = true;
@@ -3070,7 +3212,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   } else if (status == 'RESULT_VISIBLE') {
                     final String foundUrl = (poll['url'] ?? '').toString();
                     final bool isNew = poll['isNew'] == true;
-                    if (foundUrl.isNotEmpty && (isNew || sawTransition)) {
+                    if (foundUrl.isNotEmpty &&
+                        (isNew || sawTransition) &&
+                        !claimedResultUrls.contains(foundUrl)) {
+                      claimedResultUrls.add(foundUrl);
                       resultImgUrl = foundUrl;
                       break;
                     }
@@ -3128,7 +3273,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               shouldRetry = true;
             }
 
-            if (wasCancelledByUser || !mounted || !_isRunning || hitLimitOrAuth) {
+            if (wasCancelledByUser ||
+                !mounted ||
+                !_isRunning ||
+                hitLimitOrAuth) {
               break;
             }
 
@@ -3218,10 +3366,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         await _loadAppGallery();
       }
     } finally {
-      for (final h in extraHeadless) {
-        try {
-          await h.dispose();
-        } catch (_) {}
+      _extraControllers.clear();
+      _extraCreatedCompleters.clear();
+      _extraLoadCompleters.clear();
+      if (mounted && _extraWorkerCount != 0) {
+        setState(() => _extraWorkerCount = 0);
       }
       unawaited(_setKeepScreenOn(false));
     }
@@ -4027,6 +4176,48 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       ),
       body: Stack(
         children: [
+          for (int w = 1; w <= _extraWorkerCount; w++)
+            Positioned.fill(
+              child: Opacity(
+                opacity: 0.01,
+                child: IgnorePointer(
+                  ignoring: true,
+                  child: InAppWebView(
+                    key: ValueKey('worker_webview_$w'),
+                    initialUrlRequest: URLRequest(url: WebUri('about:blank')),
+                    initialSettings: InAppWebViewSettings(
+                      javaScriptEnabled: true,
+                      domStorageEnabled: true,
+                      thirdPartyCookiesEnabled: true,
+                      userAgent: _mobileUserAgent,
+                    ),
+                    initialUserScripts: UnmodifiableListView<UserScript>([
+                      UserScript(
+                        source: _tabTaskIsolationScript,
+                        injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                      ),
+                    ]),
+                    onWebViewCreated: (ctrl) {
+                      _extraControllers[w] = ctrl;
+                      final c = _extraCreatedCompleters[w];
+                      if (c != null && !c.isCompleted) c.complete(ctrl);
+                    },
+                    onLoadStop: (_, url) {
+                      if (url != null && url.host.contains('aifaceswap.io')) {
+                        final c = _extraLoadCompleters[w];
+                        if (c != null && !c.isCompleted) c.complete();
+                      }
+                    },
+                    onReceivedError: (_, request, __) {
+                      if (request.isForMainFrame == true) {
+                        final c = _extraLoadCompleters[w];
+                        if (c != null && !c.isCompleted) c.complete();
+                      }
+                    },
+                  ),
+                ),
+              ),
+            ),
           Opacity(
             opacity: _showWebDebug ? 1.0 : 0.01,
             child: IgnorePointer(
@@ -4041,9 +4232,17 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   javaScriptCanOpenWindowsAutomatically: true,
                   userAgent: _mobileUserAgent,
                 ),
+                initialUserScripts: UnmodifiableListView<UserScript>([
+                  UserScript(
+                    source: _tabTaskIsolationScript,
+                    injectionTime: UserScriptInjectionTime.AT_DOCUMENT_START,
+                  ),
+                ]),
                 onWebViewCreated: (controller) => _webController = controller,
                 onLoadStop: (controller, url) {
-                  if (_pageLoadCompleter != null &&
+                  if (url != null &&
+                      url.host.contains('aifaceswap.io') &&
+                      _pageLoadCompleter != null &&
                       !_pageLoadCompleter!.isCompleted) {
                     _pageLoadCompleter!.complete();
                   }

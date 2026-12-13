@@ -274,6 +274,42 @@ async function ensureBrowser({ headless = true } = {}) {
         get: () => ['vi-VN', 'vi', 'en-US', 'en'],
       });
       if (!window.chrome) window.chrome = { runtime: {} };
+
+      // Cô lập currentTaskStatus theo từng tab để 3 tab song song không ghi đè task của nhau
+      if (!window.__FS_TASK_ISOLATED__) {
+        window.__FS_TASK_ISOLATED__ = true;
+        const mem = new Map();
+        const isTaskKey = (k) => {
+          const s = String(k || '').toLowerCase();
+          return s.includes('currenttaskstatus') || s.includes('taskstatus');
+        };
+        try {
+          const proto = Storage.prototype;
+          const origGet = proto.getItem;
+          const origSet = proto.setItem;
+          const origRemove = proto.removeItem;
+          proto.getItem = function (key) {
+            if (this === window.localStorage && isTaskKey(key)) {
+              return mem.has(String(key)) ? mem.get(String(key)) : null;
+            }
+            return origGet.call(this, key);
+          };
+          proto.setItem = function (key, val) {
+            if (this === window.localStorage && isTaskKey(key)) {
+              mem.set(String(key), String(val));
+              return;
+            }
+            return origSet.call(this, key, val);
+          };
+          proto.removeItem = function (key) {
+            if (this === window.localStorage && isTaskKey(key)) {
+              mem.delete(String(key));
+              return;
+            }
+            return origRemove.call(this, key);
+          };
+        } catch (_) {}
+      }
     });
     // Chặn các script quảng cáo/tracking nặng để tiết kiệm RAM/CPU trên Render Free (không chặn aifaceswap.io, Cloudflare hay CDN ảnh)
     const blockedHosts = [
@@ -1061,141 +1097,171 @@ async function injectAndStartSwap(page, { targetPath, sourcePath, forceUploadSou
 }
 
 async function pollSwapStatus(page, prevUrl, autoConfirmCredits) {
-  return page.evaluate(
-    ({ prevUrl, autoConfirmCredits }) => {
-      function isVisible(el) {
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        return st.display !== 'none' && st.visibility !== 'hidden';
-      }
+  let timer = null;
+  try {
+    return await Promise.race([
+      page.evaluate(
+        ({ prevUrl, autoConfirmCredits }) => {
+          function isVisible(el) {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            return st.display !== 'none' && st.visibility !== 'hidden';
+          }
 
-      function classifyTransient(text) {
-        const lower = String(text || '').toLowerCase();
-        if (
-          lower.includes('page has expired') ||
-          lower.includes('token mismatch') ||
-          lower.includes('csrf') ||
-          lower.includes('page expired')
-        ) {
-          return 'PAGE_EXPIRED';
-        }
-        if (
-          lower.includes('request repeated') ||
-          lower.includes('repeated request') ||
-          lower.includes('request aborted') ||
-          lower.includes('aborted') ||
-          lower.includes('network error') ||
-          lower.includes('timeout') ||
-          lower.includes('too many request') ||
-          lower.includes('frequently') ||
-          lower.includes('please wait') ||
-          lower.includes('busy') ||
-          lower.includes('overloaded') ||
-          lower.includes('try again later')
-        ) {
-          return 'REQUEST_REPEATED';
-        }
-        return null;
-      }
-
-      const priceModal = document.getElementById('price-modal');
-      if (priceModal && priceModal.classList.contains('show') && isVisible(priceModal)) {
-        return { status: 'OUT_OF_CREDITS', message: 'Tài khoản đã hết credits.' };
-      }
-      const loginModal = document.getElementById('login-modal');
-      if (loginModal && loginModal.classList.contains('show') && isVisible(loginModal)) {
-        return { status: 'NEED_LOGIN', message: 'Cần đăng nhập tài khoản để tiếp tục.' };
-      }
-
-      const swalPopup = document.querySelector('.swal2-container .swal2-popup');
-      if (isVisible(swalPopup)) {
-        const title = (swalPopup.querySelector('.swal2-title')?.innerText || '').trim();
-        const html = (swalPopup.querySelector('.swal2-html-container')?.innerText || '').trim();
-        const combined = (title + (html ? ' - ' + html : '')).trim();
-        const lower = combined.toLowerCase();
-        const isLoggedIn = Boolean(
-          (window.useUserStore && window.pinia && window.useUserStore(window.pinia).id_token) ||
-            (window.CommonHistory && window.CommonHistory.getItem('id_token'))
-        );
-        const confirmBtn = swalPopup.querySelector('.swal2-confirm');
-        const confirmText = (confirmBtn?.innerText || '').trim().toLowerCase();
-
-        if (isLoggedIn && (lower.includes('consume your credits') || confirmText.includes('continue use'))) {
-          if (autoConfirmCredits && confirmBtn) {
-            const now = Date.now();
-            if (!window.__fsLastCreditConfirmAt || now - window.__fsLastCreditConfirmAt > 4000) {
-              window.__fsLastCreditConfirmAt = now;
-              confirmBtn.click();
+          function classifyTransient(text) {
+            const lower = String(text || '').toLowerCase();
+            if (
+              lower.includes('page has expired') ||
+              lower.includes('token mismatch') ||
+              lower.includes('csrf') ||
+              lower.includes('page expired')
+            ) {
+              return 'PAGE_EXPIRED';
             }
-            return { status: 'RUNNING', progress: 'Đang dùng credits tài khoản để tiếp tục...' };
+            if (
+              lower.includes('request repeated') ||
+              lower.includes('repeated request') ||
+              lower.includes('request aborted') ||
+              lower.includes('aborted') ||
+              lower.includes('network error') ||
+              lower.includes('timeout') ||
+              lower.includes('too many request') ||
+              lower.includes('frequently') ||
+              lower.includes('please wait') ||
+              lower.includes('in progress') ||
+              lower.includes('already running') ||
+              lower.includes('busy') ||
+              lower.includes('overloaded') ||
+              lower.includes('try again later')
+            ) {
+              return 'REQUEST_REPEATED';
+            }
+            return null;
           }
-          return { status: 'CREDIT_CONFIRM', message: combined };
-        }
-        if (lower.includes('insufficient credit') || lower.includes('buy credit') || lower.includes('purchase credit')) {
-          return { status: 'OUT_OF_CREDITS', message: combined };
-        }
-        if (lower.includes('daily limit') || lower.includes('free quota') || lower.includes('sign in') || lower.includes('login')) {
-          return { status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN', message: combined };
-        }
-        const transient = classifyTransient(combined);
-        if (transient) {
-          if (confirmBtn) confirmBtn.click();
-          return { status: transient, message: combined };
-        }
-        return { status: 'SWAL', message: combined };
-      }
 
-      const errToast = document.querySelector('.el-message--error .el-message__content');
-      if (errToast && isVisible(errToast.closest('.el-message'))) {
-        const msg = (errToast.innerText || '').trim();
-        if (msg) {
-          const transient = classifyTransient(msg);
-          if (transient) {
-            errToast.closest('.el-message')?.remove();
-            return { status: transient, message: msg };
+          const priceModal = document.getElementById('price-modal');
+          if (priceModal && priceModal.classList.contains('show') && isVisible(priceModal)) {
+            return { status: 'OUT_OF_CREDITS', message: 'Tài khoản đã hết credits.' };
           }
-          return { status: 'ERROR', message: msg };
-        }
-      }
+          const loginModal = document.getElementById('login-modal');
+          if (loginModal && loginModal.classList.contains('show') && isVisible(loginModal)) {
+            return { status: 'NEED_LOGIN', message: 'Cần đăng nhập tài khoản để tiếp tục.' };
+          }
 
-      const wrapper = document.querySelector('.result-wrapper');
-      const wrapperVisible = isVisible(wrapper);
-      if (wrapperVisible) {
-        let foundUrl = '';
-        const link = wrapper.querySelector('a[href*="imgurl="]');
-        if (link) {
-          try {
-            const u = new URL(link.href);
-            const imgUrl = u.searchParams.get('imgurl');
-            if (imgUrl && imgUrl.startsWith('http')) foundUrl = imgUrl;
-          } catch (_) {}
-        }
-        if (!foundUrl) {
-          const imgs = wrapper.querySelectorAll('.el-image img');
-          for (const img of imgs) {
-            const elImg = img.closest('.el-image');
-            if (elImg && !isVisible(elImg)) continue;
-            const src = img.src || '';
-            if (src.startsWith('http') && !src.includes('face_b0736509')) {
-              foundUrl = src;
-              break;
+          const swalPopup = document.querySelector('.swal2-container .swal2-popup');
+          if (isVisible(swalPopup)) {
+            const title = (swalPopup.querySelector('.swal2-title')?.innerText || '').trim();
+            const html = (swalPopup.querySelector('.swal2-html-container')?.innerText || '').trim();
+            const combined = (title + (html ? ' - ' + html : '')).trim();
+            const lower = combined.toLowerCase();
+            const isLoggedIn = Boolean(
+              (window.useUserStore && window.pinia && window.useUserStore(window.pinia).id_token) ||
+                (window.CommonHistory && window.CommonHistory.getItem('id_token'))
+            );
+            const confirmBtn = swalPopup.querySelector('.swal2-confirm');
+            const confirmText = (confirmBtn?.innerText || '').trim().toLowerCase();
+
+            if (isLoggedIn && (lower.includes('consume your credits') || confirmText.includes('continue use'))) {
+              if (autoConfirmCredits && confirmBtn) {
+                const now = Date.now();
+                if (!window.__fsLastCreditConfirmAt || now - window.__fsLastCreditConfirmAt > 4000) {
+                  window.__fsLastCreditConfirmAt = now;
+                  confirmBtn.click();
+                }
+                return { status: 'RUNNING', progress: 'Đang dùng credits tài khoản để tiếp tục...' };
+              }
+              return { status: 'CREDIT_CONFIRM', message: combined };
+            }
+            if (lower.includes('insufficient credit') || lower.includes('buy credit') || lower.includes('purchase credit')) {
+              return { status: 'OUT_OF_CREDITS', message: combined };
+            }
+            if (lower.includes('daily limit') || lower.includes('free quota') || lower.includes('sign in') || lower.includes('login')) {
+              return { status: isLoggedIn ? 'OUT_OF_CREDITS' : 'NEED_LOGIN', message: combined };
+            }
+            const transient = classifyTransient(combined);
+            if (transient) {
+              if (confirmBtn) confirmBtn.click();
+              return { status: transient, message: combined };
+            }
+            return { status: 'SWAL', message: combined };
+          }
+
+          const allToasts = document.querySelectorAll('.el-message');
+          for (const toastEl of allToasts) {
+            if (!isVisible(toastEl)) continue;
+            const contentEl = toastEl.querySelector('.el-message__content') || toastEl;
+            const msg = (contentEl.innerText || '').trim();
+            if (!msg) continue;
+            const lowerMsg = msg.toLowerCase();
+            const isErrOrWarn =
+              toastEl.classList.contains('el-message--error') ||
+              toastEl.classList.contains('el-message--warning');
+            const transient = classifyTransient(msg);
+            if (transient) {
+              toastEl.remove();
+              return { status: transient, message: msg };
+            }
+            if (lowerMsg.includes('insufficient') || lowerMsg.includes('out of credit')) {
+              toastEl.remove();
+              return { status: 'OUT_OF_CREDITS', message: msg };
+            }
+            if (lowerMsg.includes('sign in') || lowerMsg.includes('please login')) {
+              toastEl.remove();
+              return { status: 'NEED_LOGIN', message: msg };
+            }
+            if (isErrOrWarn) {
+              toastEl.remove();
+              return { status: 'ERROR', message: msg };
             }
           }
-        }
-        if (foundUrl) {
-          return { status: 'RESULT_VISIBLE', url: foundUrl, isNew: foundUrl !== prevUrl };
-        }
-      }
 
-      let progress = '';
-      const progressEl = document.querySelector('#faceswap p.text-center');
-      if (progressEl && progressEl.offsetParent !== null) {
-        progress = (progressEl.innerText || '').replace(/\s+/g, ' ').trim();
-      }
-      return { status: 'RUNNING', wrapperVisible, progress };
-    },
-    { prevUrl, autoConfirmCredits }
-  );
+          const wrapper = document.querySelector('.result-wrapper');
+          const wrapperVisible = isVisible(wrapper);
+          if (wrapperVisible) {
+            let foundUrl = '';
+            const link = wrapper.querySelector('a[href*="imgurl="]');
+            if (link) {
+              try {
+                const u = new URL(link.href);
+                const imgUrl = u.searchParams.get('imgurl');
+                if (imgUrl && imgUrl.startsWith('http')) foundUrl = imgUrl;
+              } catch (_) {}
+            }
+            if (!foundUrl) {
+              const imgs = wrapper.querySelectorAll('.el-image img');
+              for (const img of imgs) {
+                const elImg = img.closest('.el-image');
+                if (elImg && !isVisible(elImg)) continue;
+                const src = img.src || '';
+                if (src.startsWith('http') && !src.includes('face_b0736509')) {
+                  foundUrl = src;
+                  break;
+                }
+              }
+            }
+            if (foundUrl) {
+              return { status: 'RESULT_VISIBLE', url: foundUrl, isNew: foundUrl !== prevUrl };
+            }
+          }
+
+          let progress = '';
+          const progressEl = document.querySelector('#faceswap p.text-center');
+          if (progressEl && progressEl.offsetParent !== null) {
+            progress = (progressEl.innerText || '').replace(/\s+/g, ' ').trim();
+          }
+          return { status: 'RUNNING', wrapperVisible, progress };
+        },
+        { prevUrl, autoConfirmCredits }
+      ),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ status: 'POLL_TIMEOUT', progress: '' }), 10000);
+      }),
+    ]);
+  } catch (_) {
+    return { status: 'POLL_TIMEOUT', progress: '' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 let fileSaveSeq = 0;
@@ -1396,20 +1462,48 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
     );
   };
 
-  // Xếp hàng bấm Start giãn cách 3.5s giữa các luồng để AI xử lý song song 3 ảnh mà không bị "request repeated"
+  // Xếp hàng bấm Start giãn cách 3.5s (hoặc theo cooldown khi web bận) + giới hạn 40s để không bao giờ deadlock
   let submitQueueTail = Promise.resolve();
   let lastSubmitAt = 0;
+  let submitCooldownUntil = 0;
   const runInSubmitSlot = (fn) => {
     const next = submitQueueTail.then(async () => {
       if (cancelRequested || hitLimitOrAuth) return null;
-      const elapsed = Date.now() - lastSubmitAt;
-      if (lastSubmitAt > 0 && elapsed < 3500) {
-        await new Promise((r) => setTimeout(r, 3500 - elapsed));
+      const now = Date.now();
+      let waitMs = 0;
+      if (lastSubmitAt > 0 && now - lastSubmitAt < 3500) {
+        waitMs = Math.max(waitMs, 3500 - (now - lastSubmitAt));
+      }
+      if (submitCooldownUntil > now) {
+        waitMs = Math.max(waitMs, submitCooldownUntil - now);
+      }
+      while (waitMs > 0 && !cancelRequested && !hitLimitOrAuth) {
+        const step = Math.min(waitMs, 400);
+        await new Promise((r) => setTimeout(r, step));
+        waitMs -= step;
       }
       if (cancelRequested || hitLimitOrAuth) return null;
-      const res = await fn();
-      lastSubmitAt = Date.now();
-      return res;
+      let timer = null;
+      try {
+        const res = await Promise.race([
+          fn(),
+          new Promise((resolve) => {
+            timer = setTimeout(
+              () =>
+                resolve({
+                  ok: false,
+                  code: 'JS_TIMEOUT',
+                  message: 'Trình duyệt không phản hồi khi nạp ảnh (timeout 40s)',
+                }),
+              40000
+            );
+          }),
+        ]);
+        lastSubmitAt = Date.now();
+        return res;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
     });
     submitQueueTail = next.catch(() => {});
     return next;
@@ -1474,6 +1568,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
 
     let nextQueuePos = 0;
     const activeItems = new Set();
+    const claimedResultUrls = new Set();
 
     const updateActiveStatus = (fallbackMsg) => {
       if (activeItems.size > 1) {
@@ -1542,6 +1637,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
               let resultImgUrl = null;
               let pollError = null;
               let sawTransition = prevUrl.length === 0;
+              let consecutiveTimeouts = 0;
 
               for (let sec = 0; sec < 120; sec++) {
                 await new Promise((r) => setTimeout(r, 1000));
@@ -1549,6 +1645,20 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
 
                 const poll = await pollSwapStatus(page, prevUrl, prefs.autoUseCredits);
                 const st = String(poll.status || 'RUNNING');
+
+                if (st === 'POLL_TIMEOUT') {
+                  consecutiveTimeouts++;
+                  if (consecutiveTimeouts >= 3) {
+                    pollError = 'Tab trình duyệt tạm không phản hồi — đang tải lại trang...';
+                    needPageReload = true;
+                    needSourceUpload = true;
+                    shouldRetry = true;
+                    customDelaySec = 3;
+                    break;
+                  }
+                  continue;
+                }
+                consecutiveTimeouts = 0;
 
                 if (st === 'NEED_LOGIN' || st === 'OUT_OF_CREDITS') {
                   const switched = await trySharedAccountSwitch();
@@ -1592,6 +1702,7 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                   break;
                 } else if (st === 'REQUEST_REPEATED' || st === 'OVERLOADED') {
                   pollError = `Web tạm bận (${poll.message || 'request repeated'}) — đang chờ và thử lại...`;
+                  submitCooldownUntil = Date.now() + 6000;
                   needPageReload = true;
                   needSourceUpload = true;
                   shouldRetry = true;
@@ -1607,7 +1718,8 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                   break;
                 } else if (st === 'RESULT_VISIBLE') {
                   const foundUrl = String(poll.url || '');
-                  if (foundUrl && (poll.isNew || sawTransition)) {
+                  if (foundUrl && (poll.isNew || sawTransition) && !claimedResultUrls.has(foundUrl)) {
+                    claimedResultUrls.add(foundUrl);
                     resultImgUrl = foundUrl;
                     break;
                   }
