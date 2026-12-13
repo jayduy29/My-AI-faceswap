@@ -245,6 +245,10 @@ body {
 }
 
 .action-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.action-row #btn-start,
+.action-row #btn-stop { flex: 1 0 100%; }
+.action-row #btn-retry-errors,
+.action-row #btn-download-batch { flex: 1 1 140px; }
 
 .btn-primary,
 .btn-secondary,
@@ -479,6 +483,7 @@ body {
 }
 .badge-download:hover { opacity: 0.9; }
 .badge-error { color: var(--danger); }
+.badge-retry { color: var(--amber); }
 
 /* Gallery Folder Filter Chips & Selection Mode */
 .folder-chips-row {
