@@ -124,6 +124,63 @@ const localState = {
   itemDurationMs: [],
 };
 
+const GUEST_QUOTA_KEY = 'fs_guest_quota_v1';
+const DEFAULT_GUEST_DAILY_FREE = 3;
+function todayUtcStr() {
+  return new Date().toISOString().slice(0, 10);
+}
+function loadLocalGuestQuota() {
+  const today = todayUtcStr();
+  try {
+    const raw = JSON.parse(localStorage.getItem(GUEST_QUOTA_KEY) || 'null');
+    if (raw && raw.dateUtc === today) {
+      return {
+        dateUtc: today,
+        used: Math.max(0, Number(raw.used || 0)),
+        limit: Math.max(DEFAULT_GUEST_DAILY_FREE, Number(raw.limit || DEFAULT_GUEST_DAILY_FREE)),
+        exhausted: Boolean(raw.exhausted),
+      };
+    }
+  } catch (_) {}
+  return { dateUtc: today, used: 0, limit: DEFAULT_GUEST_DAILY_FREE, exhausted: false };
+}
+let localGuestQuota = loadLocalGuestQuota();
+function saveLocalGuestQuota() {
+  try {
+    localStorage.setItem(GUEST_QUOTA_KEY, JSON.stringify(localGuestQuota));
+  } catch (_) {}
+}
+function getLocalGuestQuotaPublic() {
+  const today = todayUtcStr();
+  if (localGuestQuota.dateUtc !== today) {
+    localGuestQuota = { dateUtc: today, used: 0, limit: DEFAULT_GUEST_DAILY_FREE, exhausted: false };
+    saveLocalGuestQuota();
+  }
+  const remaining = localGuestQuota.exhausted
+    ? 0
+    : Math.max(0, Number(localGuestQuota.limit || DEFAULT_GUEST_DAILY_FREE) - Number(localGuestQuota.used || 0));
+  return {
+    dateUtc: localGuestQuota.dateUtc,
+    used: Number(localGuestQuota.used || 0),
+    limit: Number(localGuestQuota.limit || DEFAULT_GUEST_DAILY_FREE),
+    remaining,
+    exhausted: Boolean(localGuestQuota.exhausted || remaining <= 0),
+  };
+}
+function recordLocalGuestSwapSuccess() {
+  getLocalGuestQuotaPublic();
+  localGuestQuota.used += 1;
+  if (localGuestQuota.used > localGuestQuota.limit) localGuestQuota.limit = localGuestQuota.used;
+  localGuestQuota.exhausted = false;
+  saveLocalGuestQuota();
+}
+function markLocalGuestQuotaExhausted() {
+  getLocalGuestQuotaPublic();
+  localGuestQuota.exhausted = true;
+  if (localGuestQuota.used > localGuestQuota.limit) localGuestQuota.limit = localGuestQuota.used;
+  saveLocalGuestQuota();
+}
+
 // Bridge to aifaceswap.io tab via postMessage
 let workerWin = null;
 let bridgeConnected = false;
@@ -549,6 +606,7 @@ function buildLocalPublicState() {
       retryCount: t.retryCount || 0,
     })),
     account: localState.account,
+    guestQuota: getLocalGuestQuotaPublic(),
     savedAccounts: localState.savedAccounts,
     isRunning: localState.isRunning,
     hitNeedLogin: localState.hitNeedLogin,
@@ -848,7 +906,15 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
             }
           }
           hitLimit = true;
-          errMsg = st === 'NEED_LOGIN' ? 'Hết lượt khách miễn phí — hãy đăng nhập.' : 'Hết credits.';
+          if (st === 'NEED_LOGIN') {
+            markLocalGuestQuotaExhausted();
+            errMsg = 'Hết lượt khách miễn phí — hãy đăng nhập.';
+          } else {
+            callBridge('SYNC_ACCOUNT', { verifyWithServer: true }, 6000)
+              .then(applyLocalAccountSync)
+              .catch(() => {});
+            errMsg = 'Hết credits.';
+          }
           break;
         }
         if (st === 'PAGE_EXPIRED' || st === 'REQUEST_REPEATED' || st === 'OVERLOADED') {
@@ -881,6 +947,23 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
       if (resultUrl) {
         lastSwapDoneAt = Date.now();
         localState.targets[i].retryCount = 0;
+        if (!localState.account.loggedIn) {
+          recordLocalGuestSwapSuccess();
+          emitLocalState();
+        } else {
+          const prevTot = (localState.account.points || 0) + (localState.account.freePoints || 0);
+          callBridge('SYNC_ACCOUNT', { verifyWithServer: true }, 6000)
+            .then((sync) => {
+              if (sync && sync.active) applyLocalAccountSync(sync);
+            })
+            .catch(() => {
+              if (prevTot > 0) {
+                if (localState.account.freePoints > 0) localState.account.freePoints--;
+                else if (localState.account.points > 0) localState.account.points--;
+                emitLocalState();
+              }
+            });
+        }
         if (pendingSaves.length >= 3) await pendingSaves.shift();
         pendingSaves.push(downloadAndSave(i, resultUrl, itemStart));
         continue;
@@ -1049,10 +1132,17 @@ function renderState(st) {
   }
 
   const acc = st.account || {};
+  const gq = st.guestQuota || getLocalGuestQuotaPublic();
   const totalCredits = (acc.points || 0) + (acc.freePoints || 0);
-  $('account-chip-label').textContent = acc.loggedIn
-    ? `${acc.name || acc.email || 'Tài khoản'} (${totalCredits} cr)`
-    : 'Đăng nhập';
+  if (acc.loggedIn) {
+    $('account-chip-label').textContent = `${acc.name || acc.email || 'Tài khoản'} · ${totalCredits} cr`;
+    $('btn-account').title = `Credits: ${totalCredits} (Trả phí: ${acc.points || 0}, Miễn phí: ${acc.freePoints || 0})`;
+  } else {
+    $('account-chip-label').textContent = gq.exhausted
+      ? 'Đăng nhập · 0 Free'
+      : `Đăng nhập · Free ${gq.remaining}`;
+    $('btn-account').title = `Chế độ khách: còn ~${gq.remaining}/${gq.limit} lượt miễn phí hôm nay (00:00 UTC làm mới). Bấm để đăng nhập.`;
+  }
   $('btn-account').classList.toggle('logged-in', Boolean(acc.loggedIn));
 
   if (st.sourceFace && st.sourceFace.url) {
@@ -1156,22 +1246,87 @@ function renderState(st) {
     const grid = $('targets-grid');
     grid.innerHTML = '';
 
-    // Build ordered list of completed items for swipeable Lightbox navigation
-    const doneItems = [];
-    const donePosByOrigIdx = new Map();
-    st.targets.forEach((item, idx) => {
-      if (item.status === 'done' && item.savedUrl) {
-        donePosByOrigIdx.set(idx, doneItems.length);
-        doneItems.push({
+    // Tạo danh sách tất cả ảnh trong batch (kể cả ảnh lỗi / chờ thử) để bấm vào xem hình & vuốt qua lại mượt
+    const allTargetItems = st.targets.map((item, idx) => {
+      const isDone = item.status === 'done' && Boolean(item.savedUrl);
+      const retries = Number(item.retryCount || 0);
+      if (isDone) {
+        return {
           url: item.savedUrl,
           beforeUrl: item.originalUrl,
           title: `Ảnh kết quả #${idx + 1}`,
-          subtitle: '',
+          subtitle: item.name || '',
           relPath: item.savedRelPath || null,
           idx: idx + 1,
+          canDownload: true,
+          canShare: true,
           canDelete: false,
-        });
+          canRetry: false,
+          targetId: item.id,
+          canRemoveTarget: !st.isRunning,
+          statusKind: 'done',
+          statusBanner: '',
+        };
       }
+      if (item.status === 'error') {
+        return {
+          url: item.originalUrl,
+          beforeUrl: null,
+          title: `Ảnh lỗi #${idx + 1}`,
+          subtitle: item.name || '',
+          relPath: null,
+          idx: idx + 1,
+          canDownload: false,
+          canShare: false,
+          canDelete: false,
+          canRetry: Boolean(!st.isRunning && st.sourceFace),
+          targetId: item.id,
+          canRemoveTarget: !st.isRunning,
+          statusKind: 'error',
+          statusBanner: `⚠ Lỗi: ${item.errorMessage || 'Không rõ nguyên nhân khi xử lý ảnh.'}`,
+        };
+      }
+      if (item.status === 'waiting' && retries > 0) {
+        return {
+          url: item.originalUrl,
+          beforeUrl: null,
+          title: `Ảnh #${idx + 1} • Chờ thử (${retries})`,
+          subtitle: item.name || '',
+          relPath: null,
+          idx: idx + 1,
+          canDownload: false,
+          canShare: false,
+          canDelete: false,
+          canRetry: false,
+          targetId: item.id,
+          canRemoveTarget: !st.isRunning,
+          statusKind: 'retry',
+          statusBanner: `🔄 Chờ thử lại (lần ${retries}): ${
+            item.errorMessage || 'Ảnh tạm lỗi, hệ thống sẽ tự quay lại thử sau các ảnh kế tiếp.'
+          }`,
+        };
+      }
+      return {
+        url: item.originalUrl,
+        beforeUrl: null,
+        title: `Ảnh mục tiêu #${idx + 1}`,
+        subtitle: item.name || '',
+        relPath: null,
+        idx: idx + 1,
+        canDownload: false,
+        canShare: false,
+        canDelete: false,
+        canRetry: false,
+        targetId: item.id,
+        canRemoveTarget: !st.isRunning,
+        statusKind: 'info',
+        statusBanner:
+          item.status === 'processing'
+            ? retries > 0
+              ? `⏳ Đang thử lại ảnh #${idx + 1} (lần ${retries})...`
+              : `⏳ Đang ghép ảnh #${idx + 1}...`
+            : '🕒 Đang chờ xử lý',
+      };
     });
 
     st.targets.forEach((t, idx) => {
@@ -1199,11 +1354,6 @@ function renderState(st) {
           });
         };
         card.appendChild(dl);
-
-        card.onclick = () => {
-          const startPos = donePosByOrigIdx.get(idx) ?? 0;
-          openLightbox(doneItems, startPos);
-        };
       } else {
         const retries = Number(t.retryCount || 0);
         const ov = document.createElement('div');
@@ -1220,6 +1370,7 @@ function renderState(st) {
           }</span>`;
         } else if (t.status === 'error') {
           ov.innerHTML = '<span style="font-size:18px">⚠</span><span>Lỗi</span>';
+          if (t.errorMessage) card.title = `Lỗi: ${t.errorMessage}`;
         } else if (retries > 0) {
           ov.innerHTML = `<span style="font-size:16px">🔄</span><span>Chờ thử (${retries})</span>`;
           if (t.errorMessage) {
@@ -1229,39 +1380,9 @@ function renderState(st) {
           ov.innerHTML = '<span style="font-size:15px;opacity:.75">🕒</span><span>Chờ</span>';
         }
         card.appendChild(ov);
-
-        if (t.status === 'error') {
-          card.onclick = () =>
-            showErrorDetailModal(
-              `Chi tiết lỗi ảnh #${idx + 1}`,
-              t.errorMessage || 'Lỗi không xác định khi xử lý ảnh.',
-              Boolean(!st.isRunning && st.sourceFace)
-            );
-        } else if (t.status === 'waiting' && retries > 0 && t.errorMessage) {
-          card.onclick = () =>
-            showErrorDetailModal(
-              `Ảnh #${idx + 1} đang chờ thử lại (lần ${retries})`,
-              `Lần thử trước tạm gặp: ${t.errorMessage}\n\nHệ thống sẽ tự quay lại xử lý ảnh này sau các ảnh kế tiếp.`,
-              false
-            );
-        } else if (t.originalUrl) {
-          card.onclick = () =>
-            openLightbox(
-              [
-                {
-                  url: t.originalUrl,
-                  beforeUrl: null,
-                  title: `Ảnh mục tiêu #${idx + 1}`,
-                  subtitle: t.status === 'processing' ? 'Đang xử lý...' : 'Chờ xử lý',
-                  relPath: null,
-                  idx: idx + 1,
-                  canDelete: false,
-                },
-              ],
-              0
-            );
-        }
       }
+
+      card.onclick = () => openLightbox(allTargetItems, idx);
 
       if (!st.isRunning) {
         const rm = document.createElement('button');
@@ -1306,6 +1427,7 @@ function renderSettingsModal(st) {
 
 function renderAccountModal(st) {
   const acc = st.account || {};
+  const gq = st.guestQuota || getLocalGuestQuotaPublic();
   const prefs = st.prefs || {};
   const totalCredits = (acc.points || 0) + (acc.freePoints || 0);
 
@@ -1319,7 +1441,11 @@ function renderAccountModal(st) {
     $('btn-acc-claim').classList.toggle('hidden', acc.claimedPoints || acc.canClaimPoints <= 0);
     $('btn-acc-claim').textContent = `Nhận +${acc.canClaimPoints} điểm hôm nay`;
   } else {
-    $('account-summary').textContent = 'Chưa đăng nhập tài khoản aifaceswap.io';
+    $('account-summary').innerHTML = `
+      <strong>Chế độ Khách (chưa đăng nhập)</strong>
+      <div>Lượt miễn phí hôm nay: <b style="color:${gq.remaining > 0 ? '#6ee7b7' : '#fca5a5'}">${gq.remaining}/${gq.limit}</b> <span style="color:#9ca3af">(đã dùng ${gq.used}, tự làm mới 00:00 UTC)</span></div>
+      <div style="color:#9ca3af;font-size:12px;margin-top:4px">Đăng nhập tài khoản aifaceswap.io để nhận thêm +30 credits miễn phí mỗi ngày.</div>
+    `;
     $('btn-acc-logout').classList.add('hidden');
     $('btn-acc-claim').classList.add('hidden');
   }
@@ -2143,6 +2269,10 @@ const lb = {
   tx: 0,
   ty: 0,
   swipeDx: 0,
+  sliding: false,
+  pendingPos: null,
+  slideTimer: null,
+  preloadedUrls: new Set(),
   pointers: new Map(),
   dragMode: null, // 'pan' | 'swipe' | 'pinch' | null
   dragStartX: 0,
@@ -2192,10 +2322,17 @@ function clampPan(tx, ty, scale) {
   };
 }
 
+function applyTrackTransform(dx, animate = false) {
+  const track = $('preview-track');
+  if (!track) return;
+  track.classList.toggle('sliding', animate);
+  track.style.transform = `translate3d(${dx}px, 0, 0)`;
+}
+
 function applyLightboxTransform(animate = false) {
   const layer = $('preview-transform-layer');
   layer.classList.toggle('animating', animate);
-  layer.style.transform = `translate3d(${lb.tx + lb.swipeDx}px, ${lb.ty}px, 0) scale(${lb.scale})`;
+  layer.style.transform = `translate3d(${lb.tx}px, ${lb.ty}px, 0) scale(${lb.scale})`;
   const pct = Math.round(lb.scale * 100);
   $('zoom-pct').textContent = `${pct}%`;
   $('btn-zoom-reset').classList.toggle('hidden', lb.scale <= 1.02);
@@ -2208,6 +2345,7 @@ function resetLightboxZoom(animate = false) {
   lb.ty = 0;
   lb.swipeDx = 0;
   applyLightboxTransform(animate);
+  applyTrackTransform(0, animate);
 }
 
 function zoomLightboxTo(newScale, clientX = null, clientY = null, animate = true) {
@@ -2227,6 +2365,7 @@ function zoomLightboxTo(newScale, clientX = null, clientY = null, animate = true
   lb.tx = clamped.tx;
   lb.ty = clamped.ty;
   lb.swipeDx = 0;
+  applyTrackTransform(0, false);
   applyLightboxTransform(animate);
 }
 
@@ -2255,12 +2394,56 @@ function setLightboxMode(compare) {
 }
 
 function preloadLightboxNeighbors() {
-  for (const offset of [-1, 1]) {
+  for (const offset of [-2, -1, 1, 2]) {
     const idx = lb.pos + offset;
     if (idx >= 0 && idx < lb.items.length) {
-      const preloadImg = new Image();
-      preloadImg.src = lb.items[idx].url;
+      const u = lb.items[idx]?.url;
+      if (u && !lb.preloadedUrls.has(u)) {
+        lb.preloadedUrls.add(u);
+        const preloadImg = new Image();
+        preloadImg.decoding = 'async';
+        preloadImg.src = u;
+        if (typeof preloadImg.decode === 'function') {
+          preloadImg.decode().catch(() => {});
+        }
+      }
     }
+  }
+}
+
+function syncCarouselSlideImages() {
+  const cur = lb.items[lb.pos];
+  const prev = lb.pos > 0 ? lb.items[lb.pos - 1] : null;
+  const next = lb.pos < lb.items.length - 1 ? lb.items[lb.pos + 1] : null;
+
+  const curImg = $('preview-img');
+  if (cur && cur.url && curImg.getAttribute('data-src') !== cur.url) {
+    curImg.setAttribute('data-src', cur.url);
+    curImg.src = cur.url;
+  }
+
+  const prevSlide = $('preview-slide-prev');
+  const prevImg = $('preview-img-prev');
+  if (prev && prev.url) {
+    prevSlide.classList.remove('hidden');
+    if (prevImg.getAttribute('data-src') !== prev.url) {
+      prevImg.setAttribute('data-src', prev.url);
+      prevImg.src = prev.url;
+    }
+  } else {
+    prevSlide.classList.add('hidden');
+  }
+
+  const nextSlide = $('preview-slide-next');
+  const nextImg = $('preview-img-next');
+  if (next && next.url) {
+    nextSlide.classList.remove('hidden');
+    if (nextImg.getAttribute('data-src') !== next.url) {
+      nextImg.setAttribute('data-src', next.url);
+      nextImg.src = next.url;
+    }
+  } else {
+    nextSlide.classList.add('hidden');
   }
 }
 
@@ -2280,6 +2463,21 @@ function renderLightboxCurrent() {
     $('preview-subtitle').classList.add('hidden');
   }
 
+  const banner = $('preview-status-banner');
+  if (item.statusBanner) {
+    banner.textContent = item.statusBanner;
+    banner.className = `preview-status-banner ${
+      item.statusKind === 'error'
+        ? 'is-error'
+        : item.statusKind === 'retry'
+        ? 'is-retry'
+        : 'is-info'
+    }`;
+  } else {
+    banner.className = 'preview-status-banner hidden';
+    banner.textContent = '';
+  }
+
   $('btn-preview-prev').classList.toggle('hidden', !hasMultiple);
   $('btn-preview-next').classList.toggle('hidden', !hasMultiple);
   $('btn-stage-prev').classList.toggle('hidden', !hasMultiple);
@@ -2293,10 +2491,19 @@ function renderLightboxCurrent() {
   $('preview-mode-bar').classList.toggle('hidden', !hasCompare);
   if (!hasCompare) lb.compareMode = false;
 
-  $('preview-img').src = item.url;
+  syncCarouselSlideImages();
   setLightboxMode(lb.compareMode);
 
-  $('btn-preview-delete').classList.toggle('hidden', !item.canDelete);
+  const allowDownload = item.canDownload !== false;
+  const allowShare = item.canShare !== false;
+  const allowRetry = Boolean(item.canRetry);
+  const allowDelete = Boolean(item.canDelete || item.canRemoveTarget);
+  $('btn-preview-retry').classList.toggle('hidden', !allowRetry);
+  $('btn-preview-download').classList.toggle('hidden', !allowDownload);
+  $('btn-preview-share').classList.toggle('hidden', !allowShare);
+  $('btn-preview-delete').classList.toggle('hidden', !allowDelete);
+  $('btn-preview-delete').textContent = item.canRemoveTarget ? '🗑 Xóa khỏi DS' : '🗑 Xóa';
+
   $('preview-gesture-hint').textContent = hasMultiple
     ? 'Vuốt trái/phải đổi ảnh • Chụm 2 ngón hoặc chạm đúp để zoom'
     : 'Chụm 2 ngón, cuộn chuột hoặc chạm đúp để zoom';
@@ -2304,8 +2511,53 @@ function renderLightboxCurrent() {
   preloadLightboxNeighbors();
 }
 
-function goToLightboxPos(nextPos) {
-  if (!lb.open || nextPos < 0 || nextPos >= lb.items.length || nextPos === lb.pos) return;
+function commitPendingSlide() {
+  if (!lb.sliding || lb.pendingPos === null) return;
+  const targetPos = lb.pendingPos;
+  clearTimeout(lb.slideTimer);
+  lb.slideTimer = null;
+  lb.sliding = false;
+  lb.pendingPos = null;
+  lb.pos = clampVal(targetPos, 0, lb.items.length - 1);
+  lb.swipeDx = 0;
+  applyTrackTransform(0, false);
+  resetLightboxZoom(false);
+  renderLightboxCurrent();
+}
+
+function goToLightboxPos(nextPos, { animate = true } = {}) {
+  if (!lb.open) return;
+  if (lb.sliding) commitPendingSlide();
+  if (nextPos < 0 || nextPos >= lb.items.length || nextPos === lb.pos) return;
+
+  const delta = nextPos - lb.pos;
+  if (animate && !lb.compareMode && Math.abs(delta) === 1) {
+    const stageW = $('preview-single').clientWidth || 360;
+    const step = stageW + 16;
+    const targetDx = delta > 0 ? -step : step;
+    lb.sliding = true;
+    lb.pendingPos = nextPos;
+    // Đảm bảo điểm xuất phát đã được sơn trước khi bật CSS transition
+    if (lb.swipeDx === 0) {
+      applyTrackTransform(0, false);
+      void $('preview-track').offsetWidth;
+    }
+    applyTrackTransform(targetDx, true);
+    const track = $('preview-track');
+    const onDone = (evt) => {
+      if (evt && evt.target !== track) return;
+      track.removeEventListener('transitionend', onDone);
+      commitPendingSlide();
+    };
+    track.addEventListener('transitionend', onDone);
+    clearTimeout(lb.slideTimer);
+    lb.slideTimer = setTimeout(() => {
+      track.removeEventListener('transitionend', onDone);
+      commitPendingSlide();
+    }, 300);
+    return;
+  }
+
   lb.pos = nextPos;
   lb.swipeDx = 0;
   resetLightboxZoom(false);
@@ -2314,6 +2566,9 @@ function goToLightboxPos(nextPos) {
 
 function openLightbox(items, startPos = 0) {
   if (!items || items.length === 0) return;
+  clearTimeout(lb.slideTimer);
+  lb.sliding = false;
+  lb.pendingPos = null;
   lb.items = items.slice();
   lb.pos = clampVal(startPos, 0, lb.items.length - 1);
   lb.compareMode = false;
@@ -2321,6 +2576,10 @@ function openLightbox(items, startPos = 0) {
   lb.open = true;
   lb.pointers.clear();
   lb.dragMode = null;
+  lb.preloadedUrls.clear();
+  $('preview-img').removeAttribute('data-src');
+  $('preview-img-prev').removeAttribute('data-src');
+  $('preview-img-next').removeAttribute('data-src');
 
   renderLightboxCurrent();
   $('modal-preview').classList.remove('hidden');
@@ -2334,6 +2593,9 @@ function openLightbox(items, startPos = 0) {
 }
 
 function closeLightbox() {
+  clearTimeout(lb.slideTimer);
+  lb.sliding = false;
+  lb.pendingPos = null;
   lb.open = false;
   lb.pointers.clear();
   lb.dragMode = null;
@@ -2341,13 +2603,14 @@ function closeLightbox() {
   document.body.style.overflow = '';
 }
 
-// Gesture Wiring for Zoom / Pan / Pinch / Double-Tap / Swipe
+// Gesture Wiring for Zoom / Pan / Pinch / Double-Tap / Smooth 3-Slide Swipe
 (function wireLightboxGestures() {
   const stage = $('preview-single');
 
   stage.addEventListener('pointerdown', (e) => {
     if (e.target.closest('button')) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (lb.sliding) commitPendingSlide();
     stage.setPointerCapture(e.pointerId);
     lb.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -2355,6 +2618,7 @@ function closeLightbox() {
       const pts = [...lb.pointers.values()];
       lb.dragMode = 'pinch';
       lb.swipeDx = 0;
+      applyTrackTransform(0, false);
       lb.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
       lb.pinchStartScale = lb.scale;
       lb.pinchStartTx = lb.tx;
@@ -2416,14 +2680,14 @@ function closeLightbox() {
           applyLightboxTransform(false);
         }
       } else if (lb.items.length > 1) {
-        if (!lb.dragMode && Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy) * 1.05) {
+        if (!lb.dragMode && Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy) * 0.95) {
           lb.dragMode = 'swipe';
         }
         if (lb.dragMode === 'swipe') {
           const atLeftEdge = lb.pos === 0 && dx > 0;
           const atRightEdge = lb.pos === lb.items.length - 1 && dx < 0;
           lb.swipeDx = atLeftEdge || atRightEdge ? dx * 0.28 : dx;
-          applyLightboxTransform(false);
+          applyTrackTransform(lb.swipeDx, false);
         }
       }
     }
@@ -2450,14 +2714,18 @@ function closeLightbox() {
 
       if (lb.dragMode === 'swipe') {
         const velocity = Math.abs(lb.swipeDx) / Math.max(1, elapsed);
-        const shouldSwitch = Math.abs(lb.swipeDx) > 55 || (Math.abs(lb.swipeDx) > 28 && velocity > 0.35);
+        const stageW = stage.clientWidth || 360;
+        const distThreshold = Math.min(85, stageW * 0.18);
+        const shouldSwitch =
+          Math.abs(lb.swipeDx) > distThreshold ||
+          (Math.abs(lb.swipeDx) > 20 && velocity > 0.26);
         if (shouldSwitch && lb.swipeDx < 0 && lb.pos < lb.items.length - 1) {
-          goToLightboxPos(lb.pos + 1);
+          goToLightboxPos(lb.pos + 1, { animate: true });
         } else if (shouldSwitch && lb.swipeDx > 0 && lb.pos > 0) {
-          goToLightboxPos(lb.pos - 1);
+          goToLightboxPos(lb.pos - 1, { animate: true });
         } else {
           lb.swipeDx = 0;
-          applyLightboxTransform(true);
+          applyTrackTransform(0, true);
         }
       } else if (lb.dragMode === null && moved < 12 && elapsed < 280) {
         // Double-tap / double-click zoom toggle (1x <-> 2.5x at tapped point)
@@ -2524,16 +2792,20 @@ function closeLightbox() {
 })();
 
 // Lightbox Buttons
-$('btn-preview-prev').onclick = () => goToLightboxPos(lb.pos - 1);
-$('btn-stage-prev').onclick = () => goToLightboxPos(lb.pos - 1);
-$('btn-preview-next').onclick = () => goToLightboxPos(lb.pos + 1);
-$('btn-stage-next').onclick = () => goToLightboxPos(lb.pos + 1);
+$('btn-preview-prev').onclick = () => goToLightboxPos(lb.pos - 1, { animate: true });
+$('btn-stage-prev').onclick = () => goToLightboxPos(lb.pos - 1, { animate: true });
+$('btn-preview-next').onclick = () => goToLightboxPos(lb.pos + 1, { animate: true });
+$('btn-stage-next').onclick = () => goToLightboxPos(lb.pos + 1, { animate: true });
 $('btn-mode-zoom').onclick = () => setLightboxMode(false);
 $('btn-mode-compare').onclick = () => setLightboxMode(true);
 $('btn-zoom-in').onclick = () => zoomLightboxTo(lb.scale + 0.5, null, null, true);
 $('btn-zoom-out').onclick = () => zoomLightboxTo(lb.scale - 0.5, null, null, true);
 $('btn-zoom-reset').onclick = () => resetLightboxZoom(true);
 
+$('btn-preview-retry').onclick = () => {
+  closeLightbox();
+  $('btn-retry-errors').click();
+};
 $('btn-preview-download').onclick = () => {
   const item = lb.items[lb.pos];
   if (item) downloadSingleResult(item);
@@ -2544,7 +2816,21 @@ $('btn-preview-share').onclick = () => {
 };
 $('btn-preview-delete').onclick = () => {
   const item = lb.items[lb.pos];
-  if (!item || !item.canDelete || !item.relPath) return;
+  if (!item) return;
+  if (item.canRemoveTarget && item.targetId) {
+    removeTarget(item.targetId);
+    lb.items.splice(lb.pos, 1);
+    showToast('Đã xóa ảnh khỏi danh sách.', 'info', 1800);
+    if (lb.items.length === 0) {
+      closeLightbox();
+    } else {
+      lb.pos = clampVal(lb.pos, 0, lb.items.length - 1);
+      resetLightboxZoom(false);
+      renderLightboxCurrent();
+    }
+    return;
+  }
+  if (!item.canDelete || !item.relPath) return;
   showConfirmDialog({
     title: 'Xóa ảnh này?',
     message: `Ảnh "${item.title}" sẽ bị xóa khỏi bộ sưu tập.`,

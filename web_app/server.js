@@ -17,7 +17,9 @@ const PRESET_DIR = path.join(DATA_DIR, 'face_presets');
 const OUTPUT_DIR = path.join(ROOT_DIR, 'output', ALBUM_NAME);
 const PREFS_FILE = path.join(DATA_DIR, 'prefs.json');
 const PRESETS_FILE = path.join(PRESET_DIR, 'presets.json');
+const GUEST_QUOTA_FILE = path.join(DATA_DIR, 'guest_quota.json');
 const BROWSER_PROFILE_DIR = path.join(DATA_DIR, 'browser_profile');
+const DEFAULT_GUEST_DAILY_FREE = 3;
 
 for (const dir of [DATA_DIR, UPLOAD_DIR, PRESET_DIR, OUTPUT_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -40,7 +42,17 @@ const defaultPrefs = {
   lastPresetId: '',
 };
 
+function todayUtcStr() {
+  return new Date().toISOString().slice(0, 10);
+}
+
 let prefs = { ...defaultPrefs };
+let guestQuota = {
+  dateUtc: todayUtcStr(),
+  used: 0,
+  limit: DEFAULT_GUEST_DAILY_FREE,
+  exhausted: false,
+};
 let facePresets = [];
 let sourceFace = null; // { path, name, presetId }
 let targets = []; // [{ id, path, name, status, savedRelPath, savedUrl, errorMessage }]
@@ -68,12 +80,76 @@ let itemDurationMs = [];
 
 const sseClients = new Set();
 
+function ensureGuestQuotaToday() {
+  const today = todayUtcStr();
+  if (guestQuota.dateUtc !== today) {
+    guestQuota = {
+      dateUtc: today,
+      used: 0,
+      limit: DEFAULT_GUEST_DAILY_FREE,
+      exhausted: false,
+    };
+    saveGuestQuota().catch(() => {});
+  }
+}
+
+function getGuestQuotaPublic() {
+  ensureGuestQuotaToday();
+  const remaining = guestQuota.exhausted
+    ? 0
+    : Math.max(0, Number(guestQuota.limit || DEFAULT_GUEST_DAILY_FREE) - Number(guestQuota.used || 0));
+  return {
+    dateUtc: guestQuota.dateUtc,
+    used: Number(guestQuota.used || 0),
+    limit: Number(guestQuota.limit || DEFAULT_GUEST_DAILY_FREE),
+    remaining,
+    exhausted: Boolean(guestQuota.exhausted || remaining <= 0),
+  };
+}
+
+async function saveGuestQuota() {
+  await fsp.writeFile(GUEST_QUOTA_FILE, JSON.stringify(guestQuota, null, 2), 'utf8');
+}
+
+function recordGuestSwapSuccess() {
+  ensureGuestQuotaToday();
+  guestQuota.used = Number(guestQuota.used || 0) + 1;
+  if (guestQuota.used > guestQuota.limit) {
+    guestQuota.limit = guestQuota.used;
+  }
+  guestQuota.exhausted = false;
+  saveGuestQuota().catch(() => {});
+}
+
+function markGuestQuotaExhausted() {
+  ensureGuestQuotaToday();
+  guestQuota.exhausted = true;
+  if (guestQuota.used > guestQuota.limit) {
+    guestQuota.limit = guestQuota.used;
+  }
+  saveGuestQuota().catch(() => {});
+}
+
 function loadLocalData() {
   try {
     if (fs.existsSync(PREFS_FILE)) {
       const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
       prefs = { ...defaultPrefs, ...raw };
       prefs.concurrency = Math.max(1, Math.min(2, Number(prefs.concurrency || 1)));
+    }
+  } catch (_) {}
+
+  try {
+    if (fs.existsSync(GUEST_QUOTA_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(GUEST_QUOTA_FILE, 'utf8'));
+      if (raw && raw.dateUtc === todayUtcStr()) {
+        guestQuota = {
+          dateUtc: raw.dateUtc,
+          used: Math.max(0, Number(raw.used || 0)),
+          limit: Math.max(DEFAULT_GUEST_DAILY_FREE, Number(raw.limit || DEFAULT_GUEST_DAILY_FREE)),
+          exhausted: Boolean(raw.exhausted),
+        };
+      }
     }
   } catch (_) {}
 
@@ -202,6 +278,7 @@ function getPublicState() {
       retryCount: t.retryCount || 0,
     })),
     account,
+    guestQuota: getGuestQuotaPublic(),
     savedAccounts,
     isRunning,
     hitNeedLogin,
@@ -629,8 +706,8 @@ async function ensureOnTargetOrigin() {
   return page;
 }
 
-async function refreshAccountState({ verifyWithServer = false } = {}) {
-  const page = await ensureOnTargetOrigin();
+async function refreshAccountState({ verifyWithServer = false, targetPage = null } = {}) {
+  const page = targetPage || (await ensureOnTargetOrigin());
   const payload = await page.evaluate(
     new Function(
       'verifyWithServer',
@@ -642,7 +719,9 @@ async function refreshAccountState({ verifyWithServer = false } = {}) {
         }
         const store = getStore();
         let token = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
-        let user = (store && store.user) || (window.CommonHistory && window.CommonHistory.getItem('user')) || null;
+        let user = (store && store.user && Object.keys(store.user).length > 0)
+          ? store.user
+          : ((window.CommonHistory && window.CommonHistory.getItem('user')) || null);
         const claimList = getClaimList(store);
         let list = loadSaved();
         if (verifyWithServer && token) {
@@ -672,6 +751,39 @@ async function refreshAccountState({ verifyWithServer = false } = {}) {
   );
   applySyncPayload(payload);
   return payload;
+}
+
+async function syncCreditsAfterSwap(page) {
+  if (!account.loggedIn) {
+    recordGuestSwapSuccess();
+    broadcastState();
+    return;
+  }
+  const prevTotal = Number(account.points || 0) + Number(account.freePoints || 0);
+  // Đọc ngay số credits mới nhất từ Pinia (trước khi trang bị reload) rồi xác thực từ server
+  let verified = false;
+  try {
+    const syncRes = await Promise.race([
+      refreshAccountState({ verifyWithServer: true, targetPage: page }),
+      new Promise((r) => setTimeout(() => r(null), 4000)),
+    ]);
+    verified = Boolean(syncRes && syncRes.active && syncRes.active.loggedIn);
+  } catch (_) {}
+  const newTotal = Number(account.points || 0) + Number(account.freePoints || 0);
+  // Nếu máy chủ trả về quá chậm (timeout), trừ lạc quan 1 credit để giao diện cập nhật ngay
+  if (!verified && newTotal === prevTotal && prevTotal > 0) {
+    if (account.freePoints > 0) {
+      account.freePoints = Math.max(0, account.freePoints - 1);
+    } else if (account.points > 0) {
+      account.points = Math.max(0, account.points - 1);
+    }
+    const idx = savedAccounts.findIndex((a) => a.key && a.key === account.key);
+    if (idx >= 0) {
+      savedAccounts[idx].freePoints = account.freePoints;
+      savedAccounts[idx].points = account.points;
+    }
+    broadcastState();
+  }
 }
 
 async function checkAllSavedAccountsCredits() {
@@ -1833,12 +1945,14 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                         if (st === 'NEED_LOGIN') {
                           pollError = 'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản để tiếp tục.';
                           hitNeedLogin = true;
+                          markGuestQuotaExhausted();
                         } else {
                           pollError =
                             prefs.autoSwitchAccount && savedAccounts.length > 1
                               ? 'Tất cả tài khoản đã lưu đều hết credits.'
                               : 'Tài khoản đã hết credits. Mở mục Tài khoản để nhận điểm hoặc chuyển tài khoản.';
                           hitNeedLogin = false;
+                          refreshAccountState({ verifyWithServer: true, targetPage: page }).catch(() => {});
                         }
                         hitLimitOrAuth = true;
                         limitMessage = pollError;
@@ -1910,6 +2024,8 @@ async function startBatchAutomation({ retryErrorsOnly = false } = {}) {
                           adaptiveGapMs = Math.max(baseGapMs, adaptiveGapMs - 1500);
                           cleanStreak = 0;
                         }
+                        // Trừ / đồng bộ credits (hoặc lượt miễn phí khách) ngay sau mỗi ảnh thành công trước khi reload trang
+                        await syncCreditsAfterSwap(page);
                         // aifaceswap.io dùng token/Turnstile dùng 1 lần — luôn tải lại trang cho ảnh sau
                         needPageReload = true;
                         needSourceUpload = true;

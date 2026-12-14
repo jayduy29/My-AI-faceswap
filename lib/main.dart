@@ -323,6 +323,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   bool _autoSwitchAccount = true;
   bool _prefsLoaded = false;
   String _lastAutoCheckInUtcDate = '';
+  static const int _defaultGuestDailyFree = 3;
+  String _guestQuotaDateUtc = '';
+  int _guestQuotaUsed = 0;
+  int _guestQuotaLimit = _defaultGuestDailyFree;
+  bool _guestQuotaExhausted = false;
   Timer? _loginWatchTimer;
 
   String? _appDataDir;
@@ -345,9 +350,53 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   final Random _rng = Random();
   bool _isDownloadingAll = false;
 
+  String _todayUtcDateStr() =>
+      DateTime.now().toUtc().toIso8601String().substring(0, 10);
+
+  void _ensureGuestQuotaToday() {
+    final today = _todayUtcDateStr();
+    if (_guestQuotaDateUtc != today) {
+      _guestQuotaDateUtc = today;
+      _guestQuotaUsed = 0;
+      _guestQuotaLimit = _defaultGuestDailyFree;
+      _guestQuotaExhausted = false;
+    }
+  }
+
+  int get _guestFreeRemaining {
+    final today = _todayUtcDateStr();
+    if (_guestQuotaDateUtc.isNotEmpty && _guestQuotaDateUtc != today) {
+      return _defaultGuestDailyFree;
+    }
+    if (_guestQuotaExhausted) return 0;
+    return max(0, _guestQuotaLimit - _guestQuotaUsed);
+  }
+
+  void _recordGuestSwapSuccess() {
+    _ensureGuestQuotaToday();
+    _guestQuotaUsed += 1;
+    if (_guestQuotaUsed > _guestQuotaLimit) {
+      _guestQuotaLimit = _guestQuotaUsed;
+    }
+    _guestQuotaExhausted = false;
+    if (mounted) setState(() {});
+    unawaited(_saveLocalPrefs());
+  }
+
+  void _markGuestQuotaExhausted() {
+    _ensureGuestQuotaToday();
+    _guestQuotaExhausted = true;
+    if (_guestQuotaUsed > _guestQuotaLimit) {
+      _guestQuotaLimit = _guestQuotaUsed;
+    }
+    if (mounted) setState(() {});
+    unawaited(_saveLocalPrefs());
+  }
+
   @override
   void initState() {
     super.initState();
+    _guestQuotaDateUtc = _todayUtcDateStr();
     WidgetsBinding.instance.addObserver(this);
     _initGallery();
     unawaited(_initAppData());
@@ -435,6 +484,19 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 if (decoded.containsKey('autoSwitchAccount')) {
                   _autoSwitchAccount = decoded['autoSwitchAccount'] != false;
                 }
+                final String savedGuestDate =
+                    (decoded['guestQuotaDateUtc'] ?? '').toString();
+                if (savedGuestDate == _todayUtcDateStr()) {
+                  _guestQuotaDateUtc = savedGuestDate;
+                  _guestQuotaUsed =
+                      max(0, (decoded['guestQuotaUsed'] as num?)?.toInt() ?? 0);
+                  _guestQuotaLimit = max(
+                    _defaultGuestDailyFree,
+                    (decoded['guestQuotaLimit'] as num?)?.toInt() ??
+                        _defaultGuestDailyFree,
+                  );
+                  _guestQuotaExhausted = decoded['guestQuotaExhausted'] == true;
+                }
                 _prefsLoaded = true;
               });
             }
@@ -463,6 +525,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'autoDailyCheckIn': _autoDailyCheckIn,
         'autoSwitchAccount': _autoSwitchAccount,
         'lastPresetId': _selectedPresetId ?? '',
+        'guestQuotaDateUtc': _guestQuotaDateUtc,
+        'guestQuotaUsed': _guestQuotaUsed,
+        'guestQuotaLimit': _guestQuotaLimit,
+        'guestQuotaExhausted': _guestQuotaExhausted,
       }));
     } catch (_) {}
   }
@@ -1442,8 +1508,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
   Future<_AccountSyncResult> _refreshAccountState({
     bool verifyWithServer = false,
+    InAppWebViewController? controller,
   }) async {
-    if (_webController == null || _isRefreshingAccount) {
+    final InAppWebViewController? activeCtrl = controller ?? _webController;
+    if (activeCtrl == null || _isRefreshingAccount) {
       return _AccountSyncResult(active: _account, saved: _savedAccounts);
     }
     _isRefreshingAccount = true;
@@ -1500,11 +1568,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         }
         return JSON.stringify(buildSyncResult(store, token, user, list, claimList));
       """;
-      final CallAsyncJavaScriptResult? res =
-          await _webController!.callAsyncJavaScript(
-        functionBody: jsBody,
-        arguments: {'verifyWithServer': verifyWithServer},
-      );
+      final CallAsyncJavaScriptResult? res = await activeCtrl
+          .callAsyncJavaScript(
+            functionBody: jsBody,
+            arguments: {'verifyWithServer': verifyWithServer},
+          )
+          .timeout(const Duration(seconds: 6));
       if (!mounted || res == null || res.error != null) {
         return _AccountSyncResult(active: _account, saved: _savedAccounts);
       }
@@ -1519,6 +1588,63 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       _isRefreshingAccount = false;
     }
     return _AccountSyncResult(active: _account, saved: _savedAccounts);
+  }
+
+  Future<void> _syncCreditsAfterSwap(InAppWebViewController ctrl) async {
+    if (!_account.loggedIn) {
+      _recordGuestSwapSuccess();
+      return;
+    }
+    final int prevTotal = _account.totalCredits;
+    bool verified = false;
+    try {
+      final res = await _refreshAccountState(
+        verifyWithServer: true,
+        controller: ctrl,
+      ).timeout(const Duration(seconds: 4));
+      verified = res.active.loggedIn;
+    } catch (_) {}
+    if (!mounted) return;
+    // Nếu máy chủ xác thực bị timeout, trừ lạc quan 1 credit để giao diện cập nhật liên tục
+    if (!verified && _account.totalCredits == prevTotal && prevTotal > 0) {
+      final int nextFree =
+          _account.freePoints > 0 ? _account.freePoints - 1 : _account.freePoints;
+      final int nextPaid = _account.freePoints > 0
+          ? _account.points
+          : max(0, _account.points - 1);
+      setState(() {
+        _account = AccountInfo(
+          key: _account.key,
+          loggedIn: _account.loggedIn,
+          name: _account.name,
+          email: _account.email,
+          planName: _account.planName,
+          points: nextPaid,
+          freePoints: nextFree,
+          claimedPoints: _account.claimedPoints,
+          claimedDays: _account.claimedDays,
+          canClaimPoints: _account.canClaimPoints,
+        );
+        _savedAccounts = _savedAccounts.map((a) {
+          if (a.key.isNotEmpty && a.key == _account.key) {
+            return SavedAccountInfo(
+              key: a.key,
+              name: a.name,
+              email: a.email,
+              planName: a.planName,
+              points: nextPaid,
+              freePoints: nextFree,
+              claimedPoints: a.claimedPoints,
+              claimedDays: a.claimedDays,
+              canClaimPoints: a.canClaimPoints,
+              isActive: a.isActive,
+              expired: a.expired,
+            );
+          }
+          return a;
+        }).toList();
+      });
+    }
   }
 
   Future<_AccountSyncResult> _checkAllSavedAccountsCredits() async {
@@ -2128,6 +2254,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       builder: (_) => _AccountBottomSheet(
         initialAccount: _account,
         initialSavedAccounts: _savedAccounts,
+        guestFreeRemaining: _guestFreeRemaining,
+        guestQuotaUsed: _guestQuotaUsed,
+        guestQuotaLimit: _guestQuotaLimit,
         autoUseCredits: _autoUseCredits,
         autoDailyCheckIn: _autoDailyCheckIn,
         autoSwitchAccount: _autoSwitchAccount,
@@ -3316,6 +3445,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                         if (status == 'NEED_LOGIN') {
                           pollError =
                               'Hết lượt khách miễn phí. Hãy đăng nhập tài khoản ngay trong app để tiếp tục.';
+                          _markGuestQuotaExhausted();
                           if (mounted) {
                             setState(() => _hitNeedLogin = true);
                           }
@@ -3327,8 +3457,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                           if (mounted) {
                             setState(() => _hitNeedLogin = false);
                           }
-                          unawaited(
-                              _refreshAccountState(verifyWithServer: true));
+                          unawaited(_refreshAccountState(
+                              verifyWithServer: true, controller: ctrl));
                         }
                         hitLimitOrAuth = true;
                         limitMessage = pollError;
@@ -3419,6 +3549,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                           adaptiveGapMs = max(baseGapMs, adaptiveGapMs - 1500);
                           cleanStreak = 0;
                         }
+                        // Trừ / đồng bộ credits (hoặc lượt miễn phí khách) ngay sau mỗi ảnh thành công trước khi reload
+                        await _syncCreditsAfterSwap(ctrl);
                         // aifaceswap.io dùng token/Turnstile 1 lần — luôn tải lại trang cho ảnh kế tiếp
                         workerNeedReload = true;
                         workerNeedSource = true;
@@ -3766,46 +3898,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   }
 
   void _showItemDialog(BatchItem item, int index) {
-    if (item.hasResult) {
-      final List<int> doneIndices = [
-        for (int idx = 0; idx < _targets.length; idx++)
-          if (_targets[idx].hasResult) idx,
-      ];
-      final int initialPos = doneIndices.indexOf(index);
-      if (doneIndices.isEmpty || initialPos < 0) return;
-      showDialog<void>(
-        context: context,
-        builder: (_) => _ResultPreviewDialog(
-          targets: _targets,
-          doneIndices: doneIndices,
-          initialPos: initialPos,
-          onReadBytes: _resolveBatchItemBytes,
-          onDownload: (it, origIdx) => _downloadSingleImage(it, origIdx),
-          onShare: (it, origIdx) => _shareBatchItem(it, origIdx),
-        ),
-      );
-    } else if (item.errorMessage != null) {
-      final bool isDeferredRetry =
-          item.status == ItemStatus.waiting && item.retryCount > 0;
-      showDialog<void>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF1A1D24),
-          title: Text(isDeferredRetry
-              ? 'Ảnh #${index + 1} đang chờ thử lại (lần ${item.retryCount})'
-              : 'Chi tiết lỗi ảnh #${index + 1}'),
-          content: Text(isDeferredRetry
-              ? 'Lần thử trước tạm gặp: ${item.errorMessage!}\n\nHệ thống sẽ tự quay lại xử lý ảnh này sau các ảnh kế tiếp.'
-              : item.errorMessage!),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Đóng'),
-            ),
-          ],
-        ),
-      );
-    }
+    if (_targets.isEmpty || index < 0 || index >= _targets.length) return;
+    showDialog<void>(
+      context: context,
+      builder: (_) => _ResultPreviewDialog(
+        targets: _targets,
+        initialPos: index,
+        isBatchRunning: _isRunning,
+        canRetryErrors: !_isRunning && _sourceFace != null,
+        onReadBytes: _resolveBatchItemBytes,
+        onDownload: (it, origIdx) => _downloadSingleImage(it, origIdx),
+        onShare: (it, origIdx) => _shareBatchItem(it, origIdx),
+        onRetryErrors: () => _startBatchAutomation(retryErrorsOnly: true),
+        onRemoveTarget: (origIdx) => _removeTargetAt(origIdx),
+      ),
+    );
   }
 
   void _showGalleryDialog(List<GalleryEntry> entries, int initialIndex) {
@@ -4344,15 +4451,37 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                             ),
                           ),
                         ]
-                      : const [
-                          Icon(Icons.login, size: 15, color: Colors.white),
-                          SizedBox(width: 4),
-                          Text(
+                      : [
+                          const Icon(Icons.login,
+                              size: 14, color: Colors.white),
+                          const SizedBox(width: 4),
+                          const Text(
                             'Đăng nhập',
                             style: TextStyle(
                               fontSize: 12,
                               fontWeight: FontWeight.w600,
                               color: Colors.white,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 5, vertical: 1),
+                            decoration: BoxDecoration(
+                              color: _guestFreeRemaining > 0
+                                  ? const Color(0x332ECC71)
+                                  : const Color(0x33F87171),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              'Free $_guestFreeRemaining',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: _guestFreeRemaining > 0
+                                    ? Colors.greenAccent
+                                    : Colors.redAccent,
+                              ),
                             ),
                           ),
                         ],
@@ -5202,6 +5331,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 class _AccountBottomSheet extends StatefulWidget {
   final AccountInfo initialAccount;
   final List<SavedAccountInfo> initialSavedAccounts;
+  final int guestFreeRemaining;
+  final int guestQuotaUsed;
+  final int guestQuotaLimit;
   final bool autoUseCredits;
   final bool autoDailyCheckIn;
   final bool autoSwitchAccount;
@@ -5225,6 +5357,9 @@ class _AccountBottomSheet extends StatefulWidget {
   const _AccountBottomSheet({
     required this.initialAccount,
     required this.initialSavedAccounts,
+    required this.guestFreeRemaining,
+    required this.guestQuotaUsed,
+    required this.guestQuotaLimit,
     required this.autoUseCredits,
     required this.autoDailyCheckIn,
     required this.autoSwitchAccount,
@@ -5740,6 +5875,55 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
           'Đăng nhập tài khoản',
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
         ),
+      if (!isAdding) ...[
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF1F232C),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: widget.guestFreeRemaining > 0
+                  ? const Color(0x552ECC71)
+                  : const Color(0x55F87171),
+            ),
+          ),
+          child: Row(
+            children: [
+              Icon(
+                Icons.card_giftcard,
+                size: 20,
+                color: widget.guestFreeRemaining > 0
+                    ? Colors.greenAccent
+                    : Colors.redAccent,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Chế độ Khách • Lượt Free hôm nay: ${widget.guestFreeRemaining}/${widget.guestQuotaLimit}',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: widget.guestFreeRemaining > 0
+                            ? Colors.greenAccent
+                            : Colors.redAccent,
+                      ),
+                    ),
+                    Text(
+                      'Đã dùng ${widget.guestQuotaUsed} lượt (tự làm mới 00:00 UTC). Đăng nhập để nhận thêm +30 credits/ngày.',
+                      style:
+                          const TextStyle(fontSize: 11, color: Colors.white54),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
       const SizedBox(height: 6),
       const Text(
         'Đăng nhập tài khoản aifaceswap.io để nhận điểm miễn phí hằng ngày và dùng credits của bạn.',
@@ -6333,15 +6517,19 @@ class _BeforeAfterCompareViewState extends State<_BeforeAfterCompareView> {
 }
 
 class _ZoomableImagePage extends StatefulWidget {
-  final Uint8List bytes;
-  const _ZoomableImagePage({required this.bytes});
+  final Uint8List? bytes;
+  final File? file;
+  const _ZoomableImagePage({this.bytes, this.file});
 
   @override
   State<_ZoomableImagePage> createState() => _ZoomableImagePageState();
 }
 
-class _ZoomableImagePageState extends State<_ZoomableImagePage> {
+class _ZoomableImagePageState extends State<_ZoomableImagePage>
+    with SingleTickerProviderStateMixin {
   final TransformationController _transformCtrl = TransformationController();
+  late final AnimationController _zoomAnimCtrl;
+  Animation<Matrix4>? _zoomAnim;
   bool _isZoomed = false;
   Offset? _doubleTapLocalPos;
 
@@ -6349,10 +6537,19 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
   void initState() {
     super.initState();
     _transformCtrl.addListener(_onTransformChanged);
+    _zoomAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        if (_zoomAnim != null) {
+          _transformCtrl.value = _zoomAnim!.value;
+        }
+      });
   }
 
   @override
   void dispose() {
+    _zoomAnimCtrl.dispose();
     _transformCtrl.removeListener(_onTransformChanged);
     _transformCtrl.dispose();
     super.dispose();
@@ -6365,20 +6562,52 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
     }
   }
 
+  void _animateToMatrix(Matrix4 target) {
+    _zoomAnim = Matrix4Tween(
+      begin: _transformCtrl.value,
+      end: target,
+    ).animate(
+      CurvedAnimation(parent: _zoomAnimCtrl, curve: Curves.easeOutCubic),
+    );
+    _zoomAnimCtrl.forward(from: 0);
+  }
+
   void _handleDoubleTap() {
     if (_isZoomed) {
-      _transformCtrl.value = Matrix4.identity();
+      _animateToMatrix(Matrix4.identity());
     } else {
       final pos = _doubleTapLocalPos ?? Offset.zero;
       const double scale = 2.5;
-      _transformCtrl.value = Matrix4.identity()
+      final Matrix4 target = Matrix4.identity()
         ..translate(-pos.dx * (scale - 1), -pos.dy * (scale - 1))
         ..scale(scale);
+      _animateToMatrix(target);
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final Widget imgWidget = widget.bytes != null
+        ? Image.memory(
+            widget.bytes!,
+            fit: BoxFit.contain,
+            gaplessPlayback: true,
+            filterQuality: FilterQuality.medium,
+          )
+        : (widget.file != null
+            ? Image.file(
+                widget.file!,
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+                filterQuality: FilterQuality.medium,
+              )
+            : const Center(
+                child: Text(
+                  'Không có dữ liệu ảnh',
+                  style: TextStyle(color: Colors.white54),
+                ),
+              ));
+
     return GestureDetector(
       onDoubleTapDown: (d) => _doubleTapLocalPos = d.localPosition,
       onDoubleTap: _handleDoubleTap,
@@ -6387,9 +6616,7 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
         panEnabled: _isZoomed,
         minScale: 1.0,
         maxScale: 4.0,
-        child: Center(
-          child: Image.memory(widget.bytes, fit: BoxFit.contain),
-        ),
+        child: Center(child: imgWidget),
       ),
     );
   }
@@ -6397,19 +6624,25 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> {
 
 class _ResultPreviewDialog extends StatefulWidget {
   final List<BatchItem> targets;
-  final List<int> doneIndices;
   final int initialPos;
+  final bool isBatchRunning;
+  final bool canRetryErrors;
   final Future<Uint8List?> Function(BatchItem item) onReadBytes;
   final Future<void> Function(BatchItem item, int origIndex) onDownload;
   final Future<void> Function(BatchItem item, int origIndex) onShare;
+  final VoidCallback onRetryErrors;
+  final void Function(int origIndex) onRemoveTarget;
 
   const _ResultPreviewDialog({
     required this.targets,
-    required this.doneIndices,
     required this.initialPos,
+    required this.isBatchRunning,
+    required this.canRetryErrors,
     required this.onReadBytes,
     required this.onDownload,
     required this.onShare,
+    required this.onRetryErrors,
+    required this.onRemoveTarget,
   });
 
   @override
@@ -6418,19 +6651,26 @@ class _ResultPreviewDialog extends StatefulWidget {
 
 class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
   late final PageController _pageController;
+  late List<BatchItem> _items;
+  late List<int> _origIndices;
   late int _currentPos;
   bool _compareMode = false;
   bool _downloading = false;
   bool _sharing = false;
   final Map<int, Uint8List?> _bytesCache = {};
   final Set<int> _loadingOrigIndices = {};
+  final Set<int> _precachedOrigIndices = {};
 
   @override
   void initState() {
     super.initState();
-    _currentPos = widget.initialPos.clamp(0, widget.doneIndices.length - 1);
+    _items = List<BatchItem>.of(widget.targets);
+    _origIndices = List<int>.generate(_items.length, (i) => i);
+    _currentPos = widget.initialPos.clamp(0, max(0, _items.length - 1));
     _pageController = PageController(initialPage: _currentPos);
-    _ensureLoaded(_currentPos);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureLoaded(_currentPos);
+    });
   }
 
   @override
@@ -6443,26 +6683,55 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
     final Set<int> keepOrigIndices = {};
     for (int d = -2; d <= 2; d++) {
       final pos = centerPos + d;
-      if (pos >= 0 && pos < widget.doneIndices.length) {
-        keepOrigIndices.add(widget.doneIndices[pos]);
+      if (pos >= 0 && pos < _origIndices.length) {
+        keepOrigIndices.add(_origIndices[pos]);
       }
     }
     _bytesCache.removeWhere((origIdx, _) => !keepOrigIndices.contains(origIdx));
+    _precachedOrigIndices.removeWhere((origIdx) => !keepOrigIndices.contains(origIdx));
     for (final pos in [centerPos, centerPos - 1, centerPos + 1]) {
-      if (pos >= 0 && pos < widget.doneIndices.length) {
-        _loadOrigIndex(widget.doneIndices[pos]);
+      if (pos >= 0 && pos < _items.length) {
+        _loadAndPrecachePos(pos);
       }
     }
   }
 
-  Future<void> _loadOrigIndex(int origIdx) async {
-    if (_bytesCache.containsKey(origIdx) ||
-        _loadingOrigIndices.contains(origIdx)) {
+  Future<void> _loadAndPrecachePos(int pos) async {
+    if (pos < 0 || pos >= _items.length) return;
+    final item = _items[pos];
+    final origIdx = _origIndices[pos];
+
+    if (!item.hasResult) {
+      if (!_precachedOrigIndices.contains(origIdx) && mounted) {
+        _precachedOrigIndices.add(origIdx);
+        unawaited(
+          precacheImage(FileImage(item.file), context).catchError((_) {}),
+        );
+      }
       return;
     }
-    final item = widget.targets[origIdx];
+
+    if (_bytesCache.containsKey(origIdx)) {
+      final bytes = _bytesCache[origIdx];
+      if (bytes != null && !_precachedOrigIndices.contains(origIdx) && mounted) {
+        _precachedOrigIndices.add(origIdx);
+        unawaited(
+          precacheImage(MemoryImage(bytes), context).catchError((_) {}),
+        );
+      }
+      return;
+    }
+
+    if (_loadingOrigIndices.contains(origIdx)) return;
     if (item.resultBytes != null && item.resultBytes!.isNotEmpty) {
       _bytesCache[origIdx] = item.resultBytes;
+      if (!_precachedOrigIndices.contains(origIdx) && mounted) {
+        _precachedOrigIndices.add(origIdx);
+        unawaited(
+          precacheImage(MemoryImage(item.resultBytes!), context)
+              .catchError((_) {}),
+        );
+      }
       return;
     }
     _loadingOrigIndices.add(origIdx);
@@ -6472,6 +6741,12 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
         setState(() {
           _bytesCache[origIdx] = bytes;
         });
+        if (bytes != null && bytes.isNotEmpty) {
+          _precachedOrigIndices.add(origIdx);
+          unawaited(
+            precacheImage(MemoryImage(bytes), context).catchError((_) {}),
+          );
+        }
       }
     } finally {
       _loadingOrigIndices.remove(origIdx);
@@ -6479,19 +6754,118 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
   }
 
   void _goToPage(int pos) {
-    if (pos < 0 || pos >= widget.doneIndices.length) return;
+    if (pos < 0 || pos >= _items.length) return;
     _pageController.animateToPage(
       pos,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  void _handleRemoveCurrent() {
+    if (widget.isBatchRunning || _items.isEmpty) return;
+    final int removePos = _currentPos;
+    widget.onRemoveTarget(removePos);
+    _items.removeAt(removePos);
+    _origIndices.removeAt(removePos);
+    if (_items.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final int nextPos = removePos.clamp(0, _items.length - 1);
+    setState(() {
+      _currentPos = nextPos;
+      if (!_items[nextPos].hasResult) _compareMode = false;
+    });
+    _pageController.jumpToPage(nextPos);
+    _ensureLoaded(nextPos);
+  }
+
+  String _titleForItem(BatchItem item, int origIdx) {
+    if (item.hasResult) return 'Ảnh kết quả #${origIdx + 1}';
+    if (item.status == ItemStatus.error) return 'Ảnh lỗi #${origIdx + 1}';
+    if (item.status == ItemStatus.waiting && item.retryCount > 0) {
+      return 'Ảnh #${origIdx + 1} • Chờ thử (${item.retryCount})';
+    }
+    return 'Ảnh mục tiêu #${origIdx + 1}';
+  }
+
+  Widget? _buildStatusBanner(BatchItem item, int origIdx) {
+    if (item.hasResult) return null;
+    Color bg;
+    Color border;
+    Color fg;
+    IconData icon;
+    String text;
+
+    if (item.status == ItemStatus.error) {
+      bg = const Color(0x1FF87171);
+      border = const Color(0x66F87171);
+      fg = const Color(0xFFFECACA);
+      icon = Icons.error_outline;
+      text =
+          'Lỗi: ${item.errorMessage ?? 'Không rõ nguyên nhân khi xử lý ảnh.'}';
+    } else if (item.status == ItemStatus.waiting && item.retryCount > 0) {
+      bg = const Color(0x1FFBBF24);
+      border = const Color(0x66FBBF24);
+      fg = const Color(0xFFFDE68A);
+      icon = Icons.replay;
+      text =
+          'Chờ thử lại (lần ${item.retryCount}): ${item.errorMessage ?? 'Ảnh tạm lỗi, sẽ tự quay lại thử sau các ảnh kế tiếp.'}';
+    } else {
+      bg = const Color(0x1F6C5CE7);
+      border = const Color(0x556C5CE7);
+      fg = const Color(0xFFDDD6FE);
+      icon = item.status == ItemStatus.processing
+          ? Icons.hourglass_top
+          : Icons.schedule;
+      text = item.status == ItemStatus.processing
+          ? (item.retryCount > 0
+              ? 'Đang thử lại ảnh #${origIdx + 1} (lần ${item.retryCount})...'
+              : 'Đang ghép ảnh #${origIdx + 1}...')
+          : 'Đang chờ xử lý';
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+      child: Container(
+        width: double.infinity,
+        constraints: const BoxConstraints(maxHeight: 82),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: border),
+        ),
+        child: SingleChildScrollView(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 1),
+                child: Icon(icon, size: 15, color: fg),
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  text,
+                  style: TextStyle(color: fg, fontSize: 12, height: 1.35),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final int currentOrigIndex = widget.doneIndices[_currentPos];
-    final BatchItem currentItem = widget.targets[currentOrigIndex];
-    final bool hasMultiple = widget.doneIndices.length > 1;
+    final int currentOrigIndex = _origIndices[_currentPos];
+    final BatchItem currentItem = _items[_currentPos];
+    final bool hasMultiple = _items.length > 1;
+    final bool isDone = currentItem.hasResult;
+    final Widget? statusBanner = _buildStatusBanner(currentItem, currentOrigIndex);
 
     return Dialog(
       backgroundColor: const Color(0xFF1A1D24),
@@ -6508,7 +6882,7 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
                     children: [
                       Flexible(
                         child: Text(
-                          'Ảnh kết quả #${currentOrigIndex + 1}',
+                          _titleForItem(currentItem, currentOrigIndex),
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontWeight: FontWeight.bold),
                         ),
@@ -6523,7 +6897,7 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: Text(
-                            '${_currentPos + 1}/${widget.doneIndices.length}',
+                            '${_currentPos + 1}/${_items.length}',
                             style: const TextStyle(
                               fontSize: 11,
                               color: Color(0xFFA29BFE),
@@ -6539,13 +6913,14 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.chevron_left),
-                    onPressed:
-                        _currentPos > 0 ? () => _goToPage(_currentPos - 1) : null,
+                    onPressed: _currentPos > 0
+                        ? () => _goToPage(_currentPos - 1)
+                        : null,
                   ),
                   IconButton(
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.chevron_right),
-                    onPressed: _currentPos < widget.doneIndices.length - 1
+                    onPressed: _currentPos < _items.length - 1
                         ? () => _goToPage(_currentPos + 1)
                         : null,
                   ),
@@ -6558,56 +6933,67 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: ChoiceChip(
-                    label: const Center(
-                      child: Text('Kết quả (Zoom)',
-                          style: TextStyle(fontSize: 12)),
+          if (isDone) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: ChoiceChip(
+                      label: const Center(
+                        child: Text('Kết quả (Zoom)',
+                            style: TextStyle(fontSize: 12)),
+                      ),
+                      selected: !_compareMode,
+                      onSelected: (_) => setState(() => _compareMode = false),
                     ),
-                    selected: !_compareMode,
-                    onSelected: (_) => setState(() => _compareMode = false),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ChoiceChip(
-                    label: const Center(
-                      child: Text('So sánh Trước/Sau',
-                          style: TextStyle(fontSize: 12)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ChoiceChip(
+                      label: const Center(
+                        child: Text('So sánh Trước/Sau',
+                            style: TextStyle(fontSize: 12)),
+                      ),
+                      selected: _compareMode,
+                      onSelected: (_) => setState(() => _compareMode = true),
                     ),
-                    selected: _compareMode,
-                    onSelected: (_) => setState(() => _compareMode = true),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
+            const SizedBox(height: 8),
+          ] else if (statusBanner != null) ...[
+            statusBanner,
+          ],
           SizedBox(
             width: double.maxFinite,
             height: MediaQuery.of(context).size.height * 0.52,
             child: PageView.builder(
               controller: _pageController,
-              itemCount: widget.doneIndices.length,
-              physics: _compareMode
+              itemCount: _items.length,
+              allowImplicitScrolling: true,
+              physics: (_compareMode && isDone)
                   ? const NeverScrollableScrollPhysics()
-                  : const BouncingScrollPhysics(),
+                  : const PageScrollPhysics(parent: BouncingScrollPhysics()),
               onPageChanged: (pos) {
-                setState(() => _currentPos = pos);
+                setState(() {
+                  _currentPos = pos;
+                  if (!_items[pos].hasResult) _compareMode = false;
+                });
                 _ensureLoaded(pos);
               },
               itemBuilder: (context, pos) {
-                final int origIdx = widget.doneIndices[pos];
-                final BatchItem pageItem = widget.targets[origIdx];
+                final int origIdx = _origIndices[pos];
+                final BatchItem pageItem = _items[pos];
+                if (!pageItem.hasResult) {
+                  return _ZoomableImagePage(file: pageItem.file);
+                }
                 final Uint8List? bytes =
                     pageItem.resultBytes ?? _bytesCache[origIdx];
                 if (bytes == null) {
                   if (!_bytesCache.containsKey(origIdx)) {
-                    unawaited(_loadOrigIndex(origIdx));
+                    unawaited(_loadAndPrecachePos(pos));
                     return const Center(child: CircularProgressIndicator());
                   }
                   return const Center(
@@ -6628,84 +7014,165 @@ class _ResultPreviewDialogState extends State<_ResultPreviewDialog> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
-            child: Row(
-              children: [
-                Expanded(
-                  child: SizedBox(
-                    height: 44,
-                    child: ElevatedButton.icon(
-                      onPressed: _downloading
-                          ? null
-                          : () async {
-                              setState(() => _downloading = true);
-                              await widget.onDownload(
-                                  currentItem, currentOrigIndex);
-                              if (mounted) {
-                                setState(() => _downloading = false);
-                              }
-                            },
-                      icon: _downloading
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
+            child: isDone
+                ? Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 44,
+                          child: ElevatedButton.icon(
+                            onPressed: _downloading
+                                ? null
+                                : () async {
+                                    setState(() => _downloading = true);
+                                    await widget.onDownload(
+                                        currentItem, currentOrigIndex);
+                                    if (mounted) {
+                                      setState(() => _downloading = false);
+                                    }
+                                  },
+                            icon: _downloading
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.download,
+                                    color: Colors.white),
+                            label: const Text(
+                              'Tải về máy',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w600),
+                            ),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF6C5CE7),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
                               ),
-                            )
-                          : const Icon(Icons.download, color: Colors.white),
-                      label: const Text(
-                        'Tải về máy',
-                        style: TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.w600),
-                      ),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF6C5CE7),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: SizedBox(
-                    height: 44,
-                    child: OutlinedButton.icon(
-                      onPressed: _sharing
-                          ? null
-                          : () async {
-                              setState(() => _sharing = true);
-                              await widget.onShare(
-                                  currentItem, currentOrigIndex);
-                              if (mounted) {
-                                setState(() => _sharing = false);
-                              }
-                            },
-                      icon: _sharing
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.share, color: Colors.white),
-                      label: const Text(
-                        'Chia sẻ',
-                        style: TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.w600),
-                      ),
-                      style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: Colors.white24),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: SizedBox(
+                          height: 44,
+                          child: OutlinedButton.icon(
+                            onPressed: _sharing
+                                ? null
+                                : () async {
+                                    setState(() => _sharing = true);
+                                    await widget.onShare(
+                                        currentItem, currentOrigIndex);
+                                    if (mounted) {
+                                      setState(() => _sharing = false);
+                                    }
+                                  },
+                            icon: _sharing
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2),
+                                  )
+                                : const Icon(Icons.share, color: Colors.white),
+                            label: const Text(
+                              'Chia sẻ',
+                              style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w600),
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              side: const BorderSide(color: Colors.white24),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                    ],
+                  )
+                : Row(
+                    children: [
+                      if (currentItem.status == ItemStatus.error &&
+                          widget.canRetryErrors) ...[
+                        Expanded(
+                          child: SizedBox(
+                            height: 44,
+                            child: ElevatedButton.icon(
+                              onPressed: () {
+                                Navigator.of(context).pop();
+                                widget.onRetryErrors();
+                              },
+                              icon: const Icon(Icons.refresh,
+                                  color: Colors.white),
+                              label: const Text(
+                                'Chạy lại ảnh lỗi',
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600),
+                              ),
+                              style: ElevatedButton.styleFrom(
+                                backgroundColor: const Color(0xFFD97706),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                      if (!widget.isBatchRunning)
+                        Expanded(
+                          child: SizedBox(
+                            height: 44,
+                            child: OutlinedButton.icon(
+                              onPressed: _handleRemoveCurrent,
+                              icon: const Icon(Icons.delete_outline,
+                                  color: Colors.redAccent),
+                              label: const Text(
+                                'Xóa khỏi DS',
+                                style: TextStyle(
+                                    color: Colors.redAccent,
+                                    fontWeight: FontWeight.w600),
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                side: const BorderSide(
+                                    color: Color(0x66F87171)),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      else
+                        Expanded(
+                          child: SizedBox(
+                            height: 44,
+                            child: OutlinedButton(
+                              onPressed: () => Navigator.of(context).pop(),
+                              style: OutlinedButton.styleFrom(
+                                side: const BorderSide(color: Colors.white24),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                              ),
+                              child: const Text(
+                                'Đóng',
+                                style: TextStyle(color: Colors.white),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                ),
-              ],
-            ),
           ),
         ],
       ),
@@ -6740,6 +7207,7 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
   late int _currentIndex;
   final Map<String, Uint8List?> _bytesCache = {};
   final Set<String> _loadingUris = {};
+  final Set<String> _precachedUris = {};
   bool _deleting = false;
 
   @override
@@ -6748,7 +7216,9 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
     _entries = List<GalleryEntry>.of(widget.entries);
     _currentIndex = widget.initialIndex.clamp(0, _entries.length - 1);
     _pageController = PageController(initialPage: _currentIndex);
-    _ensureLoaded(_currentIndex);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _ensureLoaded(_currentIndex);
+    });
   }
 
   @override
@@ -6758,6 +7228,15 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
   }
 
   void _ensureLoaded(int centerIdx) {
+    final Set<String> keepUris = {};
+    for (int d = -2; d <= 2; d++) {
+      final idx = centerIdx + d;
+      if (idx >= 0 && idx < _entries.length) {
+        keepUris.add(_entries[idx].uri);
+      }
+    }
+    _bytesCache.removeWhere((u, _) => !keepUris.contains(u));
+    _precachedUris.removeWhere((u) => !keepUris.contains(u));
     for (final idx in [centerIdx, centerIdx - 1, centerIdx + 1]) {
       if (idx >= 0 && idx < _entries.length) {
         _loadUri(_entries[idx].uri);
@@ -6766,7 +7245,20 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
   }
 
   Future<void> _loadUri(String uri) async {
-    if (_bytesCache.containsKey(uri) || _loadingUris.contains(uri)) return;
+    if (_bytesCache.containsKey(uri)) {
+      final bytes = _bytesCache[uri];
+      if (bytes != null &&
+          bytes.isNotEmpty &&
+          !_precachedUris.contains(uri) &&
+          mounted) {
+        _precachedUris.add(uri);
+        unawaited(
+          precacheImage(MemoryImage(bytes), context).catchError((_) {}),
+        );
+      }
+      return;
+    }
+    if (_loadingUris.contains(uri)) return;
     _loadingUris.add(uri);
     try {
       final bytes = await widget.onReadBytes(uri);
@@ -6774,6 +7266,12 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
         setState(() {
           _bytesCache[uri] = bytes;
         });
+        if (bytes != null && bytes.isNotEmpty) {
+          _precachedUris.add(uri);
+          unawaited(
+            precacheImage(MemoryImage(bytes), context).catchError((_) {}),
+          );
+        }
       }
     } finally {
       _loadingUris.remove(uri);
@@ -6784,8 +7282,8 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
     if (index < 0 || index >= _entries.length) return;
     _pageController.animateToPage(
       index,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOut,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
     );
   }
 
@@ -6797,6 +7295,7 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
     if (!mounted) return;
     _entries.removeAt(_currentIndex);
     _bytesCache.remove(removed.uri);
+    _precachedUris.remove(removed.uri);
     if (_entries.isEmpty) {
       Navigator.of(context).pop();
       return;
@@ -6901,7 +7400,8 @@ class _GalleryPreviewDialogState extends State<_GalleryPreviewDialog> {
             child: PageView.builder(
               controller: _pageController,
               itemCount: _entries.length,
-              physics: const BouncingScrollPhysics(),
+              allowImplicitScrolling: true,
+              physics: const PageScrollPhysics(parent: BouncingScrollPhysics()),
               onPageChanged: (idx) {
                 setState(() => _currentIndex = idx);
                 _ensureLoaded(idx);
