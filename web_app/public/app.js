@@ -90,6 +90,7 @@ const localState = {
     maxBatchLimit: 100,
     concurrency: 1,
     autoRetry: true,
+    runInBackground: true,
     keepScreenOn: true,
     notifyOnDone: true,
     folderMode: 'defaultRoot',
@@ -791,7 +792,7 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
         const remMs = Math.max(0, earliest.readyAt - nowMs);
         localState.statusLog = `Đang chờ ${Math.max(1, Math.ceil(remMs / 1000))}s trước khi quay lại thử ảnh #${earliest.idx + 1}...`;
         emitLocalState();
-        await new Promise((r) => setTimeout(r, Math.min(400, Math.max(100, remMs))));
+        await bgSleep(Math.min(400, Math.max(100, remMs)));
         continue;
       }
 
@@ -806,7 +807,7 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
       if (lastSwapDoneAt > 0) {
         const elapsed = Date.now() - lastSwapDoneAt;
         if (elapsed < 3000) {
-          await new Promise((r) => setTimeout(r, 3000 - elapsed));
+          await bgSleep(3000 - elapsed);
           if (localState.cancelRequested) break;
         }
       }
@@ -876,7 +877,7 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
       let retryDelaySec = 0;
 
       for (let sec = 0; sec < 120; sec++) {
-        await new Promise((r) => setTimeout(r, 1000));
+        await bgSleep(1000);
         if (localState.cancelRequested) break;
         const poll = await callBridge('POLL_SWAP', {
           prevUrl,
@@ -1059,6 +1060,41 @@ function showErrorDetailModal(title, message, canRetry = false) {
   $('modal-error-detail').classList.remove('hidden');
 }
 
+// Web Worker timer chống trình duyệt đóng băng setTimeout khi chuyển sang tab/app khác
+let bgTimerWorker = null;
+let bgTimerSeq = 1;
+const bgTimerResolvers = new Map();
+function ensureBgTimerWorker() {
+  if (bgTimerWorker || typeof Worker === 'undefined') return bgTimerWorker;
+  try {
+    const code = `self.onmessage = (e) => { const { id, ms } = e.data; setTimeout(() => self.postMessage(id), ms); };`;
+    const blob = new Blob([code], { type: 'application/javascript' });
+    bgTimerWorker = new Worker(URL.createObjectURL(blob));
+    bgTimerWorker.onmessage = (evt) => {
+      const fn = bgTimerResolvers.get(evt.data);
+      if (fn) {
+        bgTimerResolvers.delete(evt.data);
+        fn();
+      }
+    };
+  } catch (_) {
+    bgTimerWorker = null;
+  }
+  return bgTimerWorker;
+}
+function bgSleep(ms) {
+  const useWorker =
+    (appState?.prefs?.runInBackground !== false) &&
+    (localState.prefs.runInBackground !== false);
+  const w = useWorker ? ensureBgTimerWorker() : null;
+  if (!w) return new Promise((r) => setTimeout(r, ms));
+  return new Promise((resolve) => {
+    const id = bgTimerSeq++;
+    bgTimerResolvers.set(id, resolve);
+    w.postMessage({ id, ms });
+  });
+}
+
 let wakeLockSentinel = null;
 async function syncWakeLock(shouldLock) {
   if (!('wakeLock' in navigator)) return;
@@ -1075,10 +1111,54 @@ async function syncWakeLock(shouldLock) {
   } catch (_) {}
 }
 
+let serverEventSource = null;
+function connectServerEvents() {
+  if (isStandaloneMode) return;
+  try {
+    if (serverEventSource && serverEventSource.readyState !== EventSource.CLOSED) {
+      return;
+    }
+    if (serverEventSource) {
+      try {
+        serverEventSource.close();
+      } catch (_) {}
+    }
+    serverEventSource = new EventSource('/api/events');
+    serverEventSource.onmessage = (evt) => {
+      try {
+        const st = JSON.parse(evt.data);
+        renderState(st);
+        if (!st.isRunning && st.completedCount > 0) loadGallery().catch(() => {});
+      } catch (_) {}
+    };
+  } catch (_) {}
+}
+
+async function resyncServerStateNow() {
+  if (isStandaloneMode) return;
+  connectServerEvents();
+  try {
+    const st = await api('/api/state');
+    if (st) {
+      renderState(st);
+      if (st.completedCount > 0) loadGallery().catch(() => {});
+    }
+  } catch (_) {}
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && appState?.isRunning && appState?.prefs?.keepScreenOn) {
-    syncWakeLock(true);
+  if (document.visibilityState === 'visible') {
+    if (appState?.isRunning && appState?.prefs?.keepScreenOn) {
+      syncWakeLock(true);
+    }
+    resyncServerStateNow();
   }
+});
+window.addEventListener('focus', () => {
+  resyncServerStateNow();
+});
+window.addEventListener('pageshow', () => {
+  resyncServerStateNow();
 });
 
 function playDoneNotification(doneCount, totalCount) {
@@ -1124,6 +1204,15 @@ function renderState(st) {
   appState = st;
   const prefs = st.prefs || {};
   const hasLimit = prefs.maxBatchLimit > 0;
+
+  // Cập nhật tiêu đề tab theo tiến độ để theo dõi dễ dàng khi chuyển tab/ứng dụng
+  if (st.isRunning) {
+    document.title = `(${st.completedCount}/${st.targets.length}) Đang ghép • FaceSwap Auto`;
+  } else if (prevRunning && st.completedCount > 0) {
+    document.title = `✓ Xong ${st.completedCount}/${st.targets.length} • FaceSwap Auto`;
+  } else {
+    document.title = 'FaceSwap Auto — Web';
+  }
 
   // Wake lock & completion notification
   syncWakeLock(Boolean(st.isRunning && prefs.keepScreenOn !== false));
@@ -1415,6 +1504,7 @@ function renderSettingsModal(st) {
     btn.classList.toggle('active', btn.dataset.folder === prefs.folderMode);
   });
   $('pref-auto-retry').checked = Boolean(prefs.autoRetry);
+  $('pref-run-in-background').checked = prefs.runInBackground !== false;
   $('pref-keep-screen-on').checked = prefs.keepScreenOn !== false;
   $('pref-notify-done').checked = prefs.notifyOnDone !== false;
   const customInput = $('pref-custom-folder');
@@ -3080,6 +3170,12 @@ document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ folderMode: btn.dataset.folder });
 });
 $('pref-auto-retry').onchange = (e) => savePrefsPatch({ autoRetry: e.target.checked });
+$('pref-run-in-background').onchange = (e) => {
+  savePrefsPatch({ runInBackground: e.target.checked });
+  if (e.target.checked && 'Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission().catch(() => {});
+  }
+};
 $('pref-keep-screen-on').onchange = (e) => savePrefsPatch({ keepScreenOn: e.target.checked });
 $('pref-notify-done').onchange = (e) => {
   savePrefsPatch({ notifyOnDone: e.target.checked });
@@ -3244,13 +3340,6 @@ $('btn-gallery-delete-selected').onclick = () => {
 if (isStandaloneMode) {
   initStandalone();
 } else {
-  const es = new EventSource('/api/events');
-  es.onmessage = (evt) => {
-    try {
-      const st = JSON.parse(evt.data);
-      renderState(st);
-      if (!st.isRunning && st.completedCount > 0) loadGallery().catch(() => {});
-    } catch (_) {}
-  };
+  connectServerEvents();
   loadGallery().catch(() => {});
 }

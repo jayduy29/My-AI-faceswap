@@ -32,6 +32,7 @@ const defaultPrefs = {
   maxBatchLimit: 100, // 0 = không giới hạn
   concurrency: 1, // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web báo bận)
   autoRetry: true,
+  runInBackground: true,
   keepScreenOn: true,
   notifyOnDone: true,
   folderMode: 'defaultRoot', // defaultRoot | byDate | custom
@@ -2220,10 +2221,22 @@ app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders();
   sseClients.add(res);
   res.write(`data: ${JSON.stringify(getPublicState())}\n\n`);
-  req.on('close', () => sseClients.delete(res));
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch (_) {
+      clearInterval(heartbeat);
+      sseClients.delete(res);
+    }
+  }, 20000);
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    sseClients.delete(res);
+  });
 });
 
 app.get('/api/state', (_req, res) => res.json(getPublicState()));
@@ -2384,6 +2397,7 @@ app.post('/api/prefs', async (req, res) => {
     prefs.concurrency = Math.min(2, Math.floor(b.concurrency));
   }
   if (typeof b.autoRetry === 'boolean') prefs.autoRetry = b.autoRetry;
+  if (typeof b.runInBackground === 'boolean') prefs.runInBackground = b.runInBackground;
   if (typeof b.keepScreenOn === 'boolean') prefs.keepScreenOn = b.keepScreenOn;
   if (typeof b.notifyOnDone === 'boolean') prefs.notifyOnDone = b.notifyOnDone;
   if (['defaultRoot', 'byDate', 'custom'].includes(b.folderMode)) {

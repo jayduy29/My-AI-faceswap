@@ -52,6 +52,10 @@ jobs:
               '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>\n'
               '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
               '    <uses-permission android:name="android.permission.VIBRATE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>\n'
+              '    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n'
+              '    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>\n'
               '    <application'
           )
           s = s.replace("<application", perms, 1)
@@ -69,6 +73,10 @@ jobs:
                   '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
                   '                android:resource="@xml/file_paths"/>\n'
                   '        </provider>\n'
+                  '        <service\n'
+                  f'            android:name="{pkg_name}.SwapForegroundService"\n'
+                  '            android:exported="false"\n'
+                  '            android:foregroundServiceType="dataSync"/>\n'
                   '    </application>'
               )
               s = s.replace("</application>", provider_xml, 1)
@@ -221,10 +229,202 @@ jobs:
                   )
               print("Generated Android app icons from", logo_path)
 
-          # 4. AppFileProvider.kt + MainActivity.kt -> native Android MediaStore live gallery channel
+          # 4. AppFileProvider.kt + SwapForegroundService.kt + MainActivity.kt
           provider_kt_path = os.path.join(os.path.dirname(kt_path), "AppFileProvider.kt")
           with open(provider_kt_path, "w", encoding="utf-8") as f:
               f.write(pkg_line + "\n\nimport androidx.core.content.FileProvider\n\nclass AppFileProvider : FileProvider()\n")
+
+          service_kt_path = os.path.join(os.path.dirname(kt_path), "SwapForegroundService.kt")
+          service_code = pkg_line + """
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+
+          class SwapForegroundService : Service() {
+              companion object {
+                  const val CHANNEL_ID = "faceswap_bg_sync"
+                  const val NOTIF_ID = 9025
+                  const val ACTION_START = "com.jayduy.faceswap.action.START_BG"
+                  const val ACTION_STOP = "com.jayduy.faceswap.action.STOP_BG"
+                  const val EXTRA_TITLE = "title"
+                  const val EXTRA_BODY = "body"
+                  const val EXTRA_DONE = "done"
+                  const val EXTRA_TOTAL = "total"
+
+                  @Volatile
+                  var isServiceRunning: Boolean = false
+
+                  fun ensureChannel(ctx: Context) {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                          val channel = NotificationChannel(
+                              CHANNEL_ID,
+                              "Ghép ảnh chạy ngầm",
+                              NotificationManager.IMPORTANCE_LOW
+                          ).apply {
+                              description = "Giữ FaceSwap Auto chạy liên tục khi chuyển sang ứng dụng khác"
+                              setShowBadge(false)
+                          }
+                          nm.createNotificationChannel(channel)
+                      }
+                  }
+
+                  fun buildNotification(
+                      ctx: Context,
+                      title: String,
+                      body: String,
+                      done: Int,
+                      total: Int
+                  ): Notification {
+                      ensureChannel(ctx)
+                      val launchIntent = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.apply {
+                          addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                      }
+                      val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                      } else {
+                          PendingIntent.FLAG_UPDATE_CURRENT
+                      }
+                      val pendingIntent = if (launchIntent != null) {
+                          PendingIntent.getActivity(ctx, 1, launchIntent, piFlags)
+                      } else {
+                          null
+                      }
+                      val iconRes = if (ctx.applicationInfo.icon != 0) {
+                          ctx.applicationInfo.icon
+                      } else {
+                          android.R.drawable.ic_menu_gallery
+                      }
+                      val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          Notification.Builder(ctx, CHANNEL_ID)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          Notification.Builder(ctx)
+                      }
+                      builder
+                          .setSmallIcon(iconRes)
+                          .setContentTitle(title)
+                          .setContentText(body)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                      if (total > 0) {
+                          builder.setProgress(total, done.coerceIn(0, total), false)
+                      } else {
+                          builder.setProgress(0, 0, true)
+                      }
+                      if (pendingIntent != null) {
+                          builder.setContentIntent(pendingIntent)
+                      }
+                      return builder.build()
+                  }
+
+                  fun updateNotificationIfRunning(
+                      ctx: Context,
+                      title: String,
+                      body: String,
+                      done: Int,
+                      total: Int
+                  ) {
+                      if (!isServiceRunning) return
+                      try {
+                          val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                          nm.notify(NOTIF_ID, buildNotification(ctx, title, body, done, total))
+                      } catch (_: Exception) {}
+                  }
+              }
+
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelfCleanly()
+                      return START_NOT_STICKY
+                  }
+                  val title = intent?.getStringExtra(EXTRA_TITLE) ?: "FaceSwap Auto đang chạy ngầm"
+                  val body = intent?.getStringExtra(EXTRA_BODY) ?: "Đang xử lý ảnh tự động..."
+                  val done = intent?.getIntExtra(EXTRA_DONE, 0) ?: 0
+                  val total = intent?.getIntExtra(EXTRA_TOTAL, 0) ?: 0
+                  val notif = buildNotification(this, title, body, done, total)
+
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                          startForeground(
+                              NOTIF_ID,
+                              notif,
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                          )
+                      } else {
+                          startForeground(NOTIF_ID, notif)
+                      }
+                      isServiceRunning = true
+                  } catch (_: Exception) {
+                      isServiceRunning = false
+                  }
+
+                  acquireWakeLock()
+                  return START_STICKY
+              }
+
+              private fun acquireWakeLock() {
+                  try {
+                      if (wakeLock == null) {
+                          val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                          wakeLock = pm.newWakeLock(
+                              PowerManager.PARTIAL_WAKE_LOCK,
+                              "FaceSwapAuto:BatchBgWakeLock"
+                          ).apply {
+                              setReferenceCounted(false)
+                          }
+                      }
+                      if (wakeLock?.isHeld != true) {
+                          wakeLock?.acquire(3L * 60L * 60L * 1000L)
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun releaseWakeLock() {
+                  try {
+                      if (wakeLock?.isHeld == true) {
+                          wakeLock?.release()
+                      }
+                  } catch (_: Exception) {}
+              }
+
+              private fun stopSelfCleanly() {
+                  isServiceRunning = false
+                  releaseWakeLock()
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                          stopForeground(STOP_FOREGROUND_REMOVE)
+                      } else {
+                          @Suppress("DEPRECATION")
+                          stopForeground(true)
+                      }
+                  } catch (_: Exception) {}
+                  stopSelf()
+              }
+
+              override fun onDestroy() {
+                  isServiceRunning = false
+                  releaseWakeLock()
+                  super.onDestroy()
+              }
+          }
+          """
+          svc_lines = service_code.splitlines()
+          svc_cleaned = svc_lines[0] + "\n" + textwrap.dedent("\n".join(svc_lines[1:]))
+          open(service_kt_path, "w", encoding="utf-8").write(svc_cleaned)
 
           kt_code = pkg_line + """
 
@@ -244,9 +444,16 @@ jobs:
           import android.net.Uri
           import android.os.Build
           import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.PowerManager
           import android.provider.MediaStore
+          import android.provider.Settings
           import android.util.Size
+          import android.view.View
+          import android.view.ViewGroup
           import android.view.WindowManager
+          import android.webkit.WebView
           import androidx.core.content.FileProvider
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
@@ -261,6 +468,86 @@ jobs:
               private val notifChannelId = "faceswap_batch_done"
               private val notifId = 9022
               private var pendingPermissionResult: MethodChannel.Result? = null
+              @Volatile
+              private var keepRunningInBackground: Boolean = false
+              private val mainHandler = Handler(Looper.getMainLooper())
+
+              private fun resumeAllWebViewsInView(view: View?) {
+                  if (view == null) return
+                  if (view is WebView) {
+                      try {
+                          view.onResume()
+                          view.resumeTimers()
+                      } catch (_: Exception) {}
+                      return
+                  }
+                  if (view is ViewGroup) {
+                      for (i in 0 until view.childCount) {
+                          resumeAllWebViewsInView(view.getChildAt(i))
+                      }
+                  }
+              }
+
+              private fun scheduleWebViewResume() {
+                  val task = Runnable {
+                      if (keepRunningInBackground) {
+                          resumeAllWebViewsInView(window?.decorView)
+                      }
+                  }
+                  mainHandler.postDelayed(task, 80L)
+                  mainHandler.postDelayed(task, 350L)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  if (keepRunningInBackground) {
+                      scheduleWebViewResume()
+                  }
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  if (keepRunningInBackground) {
+                      scheduleWebViewResume()
+                  }
+              }
+
+              override fun onDestroy() {
+                  keepRunningInBackground = false
+                  stopBgServiceInternal()
+                  super.onDestroy()
+              }
+
+              private fun startBgServiceInternal(title: String, body: String, done: Int, total: Int): Boolean {
+                  keepRunningInBackground = true
+                  return try {
+                      val intent = Intent(this, SwapForegroundService::class.java).apply {
+                          action = SwapForegroundService.ACTION_START
+                          putExtra(SwapForegroundService.EXTRA_TITLE, title)
+                          putExtra(SwapForegroundService.EXTRA_BODY, body)
+                          putExtra(SwapForegroundService.EXTRA_DONE, done)
+                          putExtra(SwapForegroundService.EXTRA_TOTAL, total)
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(intent)
+                      } else {
+                          startService(intent)
+                      }
+                      true
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              private fun stopBgServiceInternal() {
+                  keepRunningInBackground = false
+                  try {
+                      val intent = Intent(this, SwapForegroundService::class.java).apply {
+                          action = SwapForegroundService.ACTION_STOP
+                      }
+                      stopService(intent)
+                  } catch (_: Exception) {}
+              }
 
               override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
                   super.configureFlutterEngine(flutterEngine)
@@ -279,6 +566,79 @@ jobs:
                                       window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                                   }
                                   result.success(true)
+                              }
+                          }
+
+                          "startBackgroundService" -> {
+                              val title = call.argument<String>("title") ?: "FaceSwap Auto đang chạy ngầm"
+                              val body = call.argument<String>("body") ?: "Đang xử lý ảnh tự động..."
+                              val done = call.argument<Int>("done") ?: 0
+                              val total = call.argument<Int>("total") ?: 0
+                              runOnUiThread {
+                                  val ok = startBgServiceInternal(title, body, done, total)
+                                  resumeAllWebViewsInView(window?.decorView)
+                                  result.success(ok)
+                              }
+                          }
+
+                          "updateBackgroundService" -> {
+                              val title = call.argument<String>("title") ?: "FaceSwap Auto đang chạy ngầm"
+                              val body = call.argument<String>("body") ?: ""
+                              val done = call.argument<Int>("done") ?: 0
+                              val total = call.argument<Int>("total") ?: 0
+                              SwapForegroundService.updateNotificationIfRunning(
+                                  applicationContext,
+                                  title,
+                                  body,
+                                  done,
+                                  total
+                              )
+                              result.success(true)
+                          }
+
+                          "stopBackgroundService" -> {
+                              runOnUiThread {
+                                  stopBgServiceInternal()
+                                  result.success(true)
+                              }
+                          }
+
+                          "resumeWebViews" -> {
+                              runOnUiThread {
+                                  resumeAllWebViewsInView(window?.decorView)
+                                  result.success(true)
+                              }
+                          }
+
+                          "isIgnoringBatteryOptimizations" -> {
+                              val ignored = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                  val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                                  pm?.isIgnoringBatteryOptimizations(packageName) == true
+                              } else {
+                                  true
+                              }
+                              result.success(ignored)
+                          }
+
+                          "requestIgnoreBatteryOptimizations" -> {
+                              try {
+                                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                      val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                                      if (pm?.isIgnoringBatteryOptimizations(packageName) != true) {
+                                          val intent = Intent(
+                                              Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                              Uri.parse("package:$packageName")
+                                          )
+                                          try {
+                                              startActivity(intent)
+                                          } catch (_: Exception) {
+                                              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                          }
+                                      }
+                                  }
+                                  result.success(true)
+                              } catch (_: Exception) {
+                                  result.success(false)
                               }
                           }
 

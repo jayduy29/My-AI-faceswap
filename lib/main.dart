@@ -336,6 +336,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   int _maxBatchLimit = 100; // 0 = không giới hạn
   int _concurrency = 1; // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web bận)
   bool _autoRetry = true;
+  bool _runInBackground = true;
   bool _keepScreenOn = true;
   bool _notifyOnDone = true;
   SaveFolderMode _folderMode = SaveFolderMode.defaultRoot;
@@ -406,6 +407,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   void dispose() {
     _loginWatchTimer?.cancel();
     unawaited(_setKeepScreenOn(false));
+    unawaited(_stopBackgroundService());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -414,7 +416,23 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _loadAppGallery();
-      unawaited(_runStartupSyncAndAutoCheckIn());
+      if (!_isRunning) {
+        unawaited(_runStartupSyncAndAutoCheckIn());
+      } else if (_runInBackground) {
+        unawaited(_resumeAllWebViewTimers());
+      }
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      // Khi chuyển sang app khác mà batch đang chạy, đánh thức lại timer WebView để JS không bị Android đóng băng
+      if (_isRunning && _runInBackground) {
+        unawaited(_resumeAllWebViewTimers());
+        Future.delayed(const Duration(milliseconds: 350), () {
+          if (mounted && _isRunning && _runInBackground) {
+            unawaited(_resumeAllWebViewTimers());
+          }
+        });
+      }
     }
   }
 
@@ -465,6 +483,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 }
                 if (decoded.containsKey('autoRetry')) {
                   _autoRetry = decoded['autoRetry'] != false;
+                }
+                if (decoded.containsKey('runInBackground')) {
+                  _runInBackground = decoded['runInBackground'] != false;
                 }
                 if (decoded.containsKey('keepScreenOn')) {
                   _keepScreenOn = decoded['keepScreenOn'] != false;
@@ -517,6 +538,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'maxBatchLimit': _maxBatchLimit,
         'concurrency': _concurrency,
         'autoRetry': _autoRetry,
+        'runInBackground': _runInBackground,
         'keepScreenOn': _keepScreenOn,
         'notifyOnDone': _notifyOnDone,
         'folderMode': _folderMode.name,
@@ -700,6 +722,78 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   Future<void> _setKeepScreenOn(bool enable) async {
     try {
       await _galleryChannel.invokeMethod('setKeepScreenOn', {'enable': enable});
+    } catch (_) {}
+  }
+
+  Future<void> _startBackgroundService({
+    required String title,
+    required String body,
+    required int done,
+    required int total,
+  }) async {
+    try {
+      await _galleryChannel.invokeMethod('startBackgroundService', {
+        'title': title,
+        'body': body,
+        'done': done,
+        'total': total,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _updateBackgroundService({
+    required String title,
+    required String body,
+    required int done,
+    required int total,
+  }) async {
+    try {
+      await _galleryChannel.invokeMethod('updateBackgroundService', {
+        'title': title,
+        'body': body,
+        'done': done,
+        'total': total,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _stopBackgroundService() async {
+    try {
+      await _galleryChannel.invokeMethod('stopBackgroundService');
+    } catch (_) {}
+  }
+
+  Future<void> _resumeAllWebViewTimers() async {
+    try {
+      await _galleryChannel.invokeMethod('resumeWebViews');
+    } catch (_) {}
+    final List<InAppWebViewController> ctrls = [
+      if (_webController != null) _webController!,
+      ..._extraControllers.values,
+    ];
+    for (final c in ctrls) {
+      try {
+        await c.resume();
+      } catch (_) {}
+      try {
+        await c.resumeTimers();
+      } catch (_) {}
+    }
+  }
+
+  Future<bool> _isIgnoringBatteryOptimizations() async {
+    try {
+      final res = await _galleryChannel
+          .invokeMethod<bool>('isIgnoringBatteryOptimizations');
+      return res == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _requestIgnoreBatteryOptimizations() async {
+    try {
+      await _galleryChannel.invokeMethod('requestIgnoreBatteryOptimizations');
     } catch (_) {}
   }
 
@@ -2308,15 +2402,19 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         maxBatchLimit: _maxBatchLimit,
         concurrency: _concurrency,
         autoRetry: _autoRetry,
+        runInBackground: _runInBackground,
         keepScreenOn: _keepScreenOn,
         notifyOnDone: _notifyOnDone,
         folderMode: _folderMode,
         customFolderName: _customFolderName,
         sanitizeFolder: _sanitizeFolderName,
+        onCheckBatteryExempt: _isIgnoringBatteryOptimizations,
+        onRequestBatteryExempt: _requestIgnoreBatteryOptimizations,
         onChanged: ({
           required int maxBatchLimit,
           required int concurrency,
           required bool autoRetry,
+          required bool runInBackground,
           required bool keepScreenOn,
           required bool notifyOnDone,
           required SaveFolderMode folderMode,
@@ -2326,6 +2424,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             _maxBatchLimit = maxBatchLimit;
             _concurrency = concurrency;
             _autoRetry = autoRetry;
+            _runInBackground = runInBackground;
             _keepScreenOn = keepScreenOn;
             _notifyOnDone = notifyOnDone;
             _folderMode = folderMode;
@@ -2333,6 +2432,17 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           });
           if (_isRunning) {
             unawaited(_setKeepScreenOn(keepScreenOn));
+            if (runInBackground) {
+              unawaited(_startBackgroundService(
+                title:
+                    'FaceSwap Auto đang chạy ngầm ($_completedCount/${_targets.length})',
+                body: _statusLog,
+                done: _completedCount,
+                total: _targets.length,
+              ));
+            } else {
+              unawaited(_stopBackgroundService());
+            }
           }
           unawaited(_saveLocalPrefs());
         },
@@ -2983,6 +3093,14 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     if (_keepScreenOn) {
       unawaited(_setKeepScreenOn(true));
     }
+    if (_runInBackground) {
+      unawaited(_startBackgroundService(
+        title: 'FaceSwap Auto đang chạy ngầm ($_completedCount/${_targets.length})',
+        body: 'Đang chuẩn bị ghép ${indicesToRun.length} ảnh...',
+        done: _completedCount,
+        total: _targets.length,
+      ));
+    }
 
     bool hitLimitOrAuth = false;
     bool wasCancelledByUser = false;
@@ -3036,7 +3154,15 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             if (savedUri != null && savedUri.isNotEmpty) {
               unawaited(_ensureThumbnail(savedUri));
             }
-            unawaited(_refreshAccountState());
+            if (_runInBackground) {
+              unawaited(_updateBackgroundService(
+                title:
+                    'FaceSwap Auto đang chạy ngầm ($_completedCount/${_targets.length})',
+                body: 'Đã lưu ảnh #${itemIdx + 1} ($_completedCount/${_targets.length})',
+                done: _completedCount,
+                total: _targets.length,
+              ));
+            }
             return;
           } else {
             downloadError =
@@ -3255,16 +3381,25 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
       void updateActiveStatus(String fallbackMsg) {
         if (!mounted) return;
+        String msg;
+        if (activeItems.length > 1) {
+          final sorted = activeItems.toList()..sort();
+          final nums = sorted.map((n) => '#${n + 1}').join(', ');
+          msg = 'Đang xử lý song song ${activeItems.length} ảnh ($nums)...';
+        } else {
+          msg = fallbackMsg;
+        }
         setState(() {
-          if (activeItems.length > 1) {
-            final sorted = activeItems.toList()..sort();
-            final nums = sorted.map((n) => '#${n + 1}').join(', ');
-            _statusLog =
-                'Đang xử lý song song ${activeItems.length} ảnh ($nums)...';
-          } else {
-            _statusLog = fallbackMsg;
-          }
+          _statusLog = msg;
         });
+        if (_runInBackground) {
+          unawaited(_updateBackgroundService(
+            title: 'FaceSwap Auto đang chạy ngầm ($_completedCount/${_targets.length})',
+            body: msg,
+            done: _completedCount,
+            total: _targets.length,
+          ));
+        }
       }
 
       Future<void> runWorker(int workerIdx) async {
@@ -3402,6 +3537,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       if (!mounted || !_isRunning || hitLimitOrAuth) {
                         if (!hitLimitOrAuth) wasCancelledByUser = true;
                         break;
+                      }
+                      if (_runInBackground && sec > 0 && sec % 8 == 0) {
+                        unawaited(ctrl.resumeTimers().catchError((_) {}));
                       }
 
                       final Map<String, dynamic> poll = await _pollSwapStatus(
@@ -3710,6 +3848,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         setState(() => _extraWorkerCount = 0);
       }
       unawaited(_setKeepScreenOn(false));
+      unawaited(_stopBackgroundService());
     }
 
     if (mounted) {
@@ -7561,15 +7700,19 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final int maxBatchLimit;
   final int concurrency;
   final bool autoRetry;
+  final bool runInBackground;
   final bool keepScreenOn;
   final bool notifyOnDone;
   final SaveFolderMode folderMode;
   final String customFolderName;
   final String Function(String raw) sanitizeFolder;
+  final Future<bool> Function() onCheckBatteryExempt;
+  final Future<void> Function() onRequestBatteryExempt;
   final void Function({
     required int maxBatchLimit,
     required int concurrency,
     required bool autoRetry,
+    required bool runInBackground,
     required bool keepScreenOn,
     required bool notifyOnDone,
     required SaveFolderMode folderMode,
@@ -7581,11 +7724,14 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
     required this.maxBatchLimit,
     required this.concurrency,
     required this.autoRetry,
+    required this.runInBackground,
     required this.keepScreenOn,
     required this.notifyOnDone,
     required this.folderMode,
     required this.customFolderName,
     required this.sanitizeFolder,
+    required this.onCheckBatteryExempt,
+    required this.onRequestBatteryExempt,
     required this.onChanged,
   });
 
@@ -7601,8 +7747,10 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   late int _maxBatchLimit;
   late int _concurrency;
   late bool _autoRetry;
+  late bool _runInBackground;
   late bool _keepScreenOn;
   late bool _notifyOnDone;
+  bool? _batteryExempt;
   late SaveFolderMode _folderMode;
   late final TextEditingController _folderCtrl;
 
@@ -7612,10 +7760,19 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
     _maxBatchLimit = widget.maxBatchLimit;
     _concurrency = widget.concurrency.clamp(1, 2);
     _autoRetry = widget.autoRetry;
+    _runInBackground = widget.runInBackground;
     _keepScreenOn = widget.keepScreenOn;
     _notifyOnDone = widget.notifyOnDone;
     _folderMode = widget.folderMode;
     _folderCtrl = TextEditingController(text: widget.customFolderName);
+    unawaited(_refreshBatteryStatus());
+  }
+
+  Future<void> _refreshBatteryStatus() async {
+    final exempt = await widget.onCheckBatteryExempt();
+    if (mounted) {
+      setState(() => _batteryExempt = exempt);
+    }
   }
 
   @override
@@ -7629,6 +7786,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
       maxBatchLimit: _maxBatchLimit,
       concurrency: _concurrency,
       autoRetry: _autoRetry,
+      runInBackground: _runInBackground,
       keepScreenOn: _keepScreenOn,
       notifyOnDone: _notifyOnDone,
       folderMode: _folderMode,
@@ -7746,11 +7904,78 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text(
+                  'Chạy ngầm liên tục khi chuyển sang app khác',
+                  style: TextStyle(fontSize: 14),
+                ),
+                subtitle: const Text(
+                  'Dùng dịch vụ nền Android + giữ timer WebView hoạt động và hiện tiến độ trên thanh thông báo',
+                  style: TextStyle(color: Colors.white54, fontSize: 12),
+                ),
+                activeColor: const Color(0xFF6C5CE7),
+                value: _runInBackground,
+                onChanged: (v) {
+                  setState(() => _runInBackground = v);
+                  _emit();
+                },
+              ),
+              if (_runInBackground)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1F232C),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: _batteryExempt == true
+                          ? const Color(0x552ECC71)
+                          : const Color(0x55FBBF24),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        _batteryExempt == true
+                            ? Icons.verified_user
+                            : Icons.battery_saver,
+                        size: 18,
+                        color: _batteryExempt == true
+                            ? Colors.greenAccent
+                            : Colors.amberAccent,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _batteryExempt == true
+                              ? 'Đã tắt giới hạn pin — chạy ngầm ổn định'
+                              : 'Khuyên dùng: Tắt tối ưu pin để Samsung/Android không đóng app khi chạy ngầm',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.white70,
+                          ),
+                        ),
+                      ),
+                      if (_batteryExempt != true)
+                        TextButton(
+                          onPressed: () async {
+                            await widget.onRequestBatteryExempt();
+                            await Future.delayed(
+                                const Duration(milliseconds: 800));
+                            await _refreshBatteryStatus();
+                          },
+                          child: const Text('Bật ngay'),
+                        ),
+                    ],
+                  ),
+                ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text(
                   'Giữ màn hình luôn sáng khi đang chạy',
                   style: TextStyle(fontSize: 14),
                 ),
                 subtitle: const Text(
-                  'Hạn chế Android tạm dừng WebView giữa chừng',
+                  'Tránh tắt màn hình khi đang mở trực tiếp ứng dụng',
                   style: TextStyle(color: Colors.white54, fontSize: 12),
                 ),
                 activeColor: const Color(0xFF6C5CE7),
