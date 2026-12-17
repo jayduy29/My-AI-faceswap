@@ -243,6 +243,63 @@
       return buildSync(store, tok, u, list);
     }
 
+    if (action === 'EXPORT_VAULT') {
+      const store = getStore();
+      const token = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
+      const user = (store && store.user && Object.keys(store.user).length > 0)
+        ? store.user
+        : ((window.CommonHistory && window.CommonHistory.getItem('user')) || null);
+      let list = loadSaved();
+      if (token) {
+        list = upsertSaved(list, user, token, false);
+        writeSaved(list);
+      }
+      const activeKey = token ? accountKey(user, token) : '';
+      return {
+        activeKey,
+        activeToken: String(token || ''),
+        activeUser: (token && user && typeof user === 'object') ? user : null,
+        saved: list,
+      };
+    }
+
+    if (action === 'IMPORT_VAULT') {
+      const vault = (payload && payload.vault) || {};
+      const store = getStore();
+      let list = loadSaved();
+      const incoming = Array.isArray(vault.saved) ? vault.saved : [];
+      for (const item of incoming) {
+        if (!item || !item.token) continue;
+        const k = String(item.key || accountKey(item, item.token));
+        const idx = list.findIndex((a) => a && (a.key === k || a.token === item.token));
+        if (idx < 0) list.push(Object.assign({}, item, { key: k, token: String(item.token) }));
+        else if ((list[idx].expired && !item.expired) || (Number(item.updatedAt || 0) > Number(list[idx].updatedAt || 0))) {
+          list[idx] = Object.assign({}, list[idx], item, { key: k, token: String(item.token) });
+        }
+      }
+      writeSaved(list);
+      let token = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
+      let user = (store && store.user) || (window.CommonHistory && window.CommonHistory.getItem('user')) || null;
+      const desiredToken = String(vault.activeToken || '');
+      if (desiredToken) {
+        const r = await verifyToken(desiredToken);
+        if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+          const d = r.json.data;
+          if (!d.api_token) d.api_token = desiredToken;
+          if (store && typeof store.onSignIn === 'function') store.onSignIn(r.json, 'verify_token');
+          else if (window.CommonHistory) {
+            window.CommonHistory.setItem('id_token', d.api_token);
+            window.CommonHistory.setItem('user', d);
+          }
+          token = d.api_token;
+          user = d;
+          list = upsertSaved(list, d, d.api_token, false);
+          writeSaved(list);
+        }
+      }
+      return buildSync(getStore(), token, user, list);
+    }
+
     if (action === 'START_SWAP') {
       const targetInput =
         document.querySelector('#sourceImage input[type="file"]') ||

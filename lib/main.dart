@@ -324,6 +324,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   bool _autoDailyCheckIn = true;
   bool _autoSwitchAccount = true;
   bool _prefsLoaded = false;
+  bool _appDataLoaded = false;
+  bool _vaultRestoredToWebView = false;
+  Map<String, dynamic>? _accountsVaultCache;
   String _lastAutoCheckInUtcDate = '';
   static const int _defaultGuestDailyFree = 3;
   String _guestQuotaDateUtc = '';
@@ -446,6 +449,104 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     await _loadAppGallery();
   }
 
+  Future<void> _writeFileAtomically(File target, String content) async {
+    try {
+      final File tmp = File('${target.path}.tmp');
+      await tmp.writeAsString(content, flush: true);
+      if (await target.exists()) {
+        try {
+          await target.delete();
+        } catch (_) {}
+      }
+      await tmp.rename(target.path);
+    } catch (_) {
+      await target.writeAsString(content, flush: true);
+    }
+  }
+
+  Future<Map<String, dynamic>?> _loadAccountsVaultFromDisk() async {
+    final dir = _appDataDir;
+    if (dir == null) return _accountsVaultCache;
+    try {
+      final vaultFile = File('$dir/accounts_vault.json');
+      if (!await vaultFile.exists()) return _accountsVaultCache;
+      final decoded = jsonDecode(await vaultFile.readAsString());
+      if (decoded is Map<String, dynamic>) {
+        _accountsVaultCache = decoded;
+        return decoded;
+      } else if (decoded is Map) {
+        final map = Map<String, dynamic>.from(decoded);
+        _accountsVaultCache = map;
+        return map;
+      }
+    } catch (_) {}
+    return _accountsVaultCache;
+  }
+
+  Future<void> _saveAccountsVaultToDisk(Map<String, dynamic> vault) async {
+    _accountsVaultCache = Map<String, dynamic>.from(vault);
+    final dir = _appDataDir;
+    if (dir == null) return;
+    try {
+      final vaultFile = File('$dir/accounts_vault.json');
+      await _writeFileAtomically(vaultFile, jsonEncode(vault));
+    } catch (_) {}
+  }
+
+  void _hydrateAccountsFromVaultCache(Map<String, dynamic> vault) {
+    final rawSaved = vault['saved'];
+    if (rawSaved is! List || rawSaved.isEmpty) return;
+    final String activeKey = (vault['activeKey'] ?? '').toString();
+    final String activeToken = (vault['activeToken'] ?? '').toString();
+    final List<SavedAccountInfo> hydratedSaved = [];
+    AccountInfo? hydratedActive;
+    for (final item in rawSaved) {
+      if (item is! Map) continue;
+      final m = Map<String, dynamic>.from(item);
+      final String k = (m['key'] ?? '').toString();
+      final String tok = (m['token'] ?? '').toString();
+      final bool isAct = activeToken.isNotEmpty &&
+          ((activeKey.isNotEmpty && k == activeKey) ||
+              (tok.isNotEmpty && tok == activeToken));
+      final info = SavedAccountInfo(
+        key: k,
+        name: (m['name'] ?? '').toString(),
+        email: (m['email'] ?? '').toString(),
+        planName: (m['planName'] ?? 'free').toString(),
+        points: (m['points'] as num?)?.toInt() ?? 0,
+        freePoints: (m['freePoints'] as num?)?.toInt() ?? 0,
+        claimedPoints: m['claimedPoints'] == true,
+        claimedDays: (m['claimedDays'] as num?)?.toInt() ?? 0,
+        canClaimPoints: (m['canClaimPoints'] as num?)?.toInt() ?? 0,
+        isActive: isAct,
+        expired: m['expired'] == true,
+      );
+      hydratedSaved.add(info);
+      if (isAct && !info.expired) {
+        hydratedActive = AccountInfo(
+          key: info.key,
+          loggedIn: true,
+          name: info.name,
+          email: info.email,
+          planName: info.planName,
+          points: info.points,
+          freePoints: info.freePoints,
+          claimedPoints: info.claimedPoints,
+          claimedDays: info.claimedDays,
+          canClaimPoints: info.canClaimPoints,
+        );
+      }
+    }
+    if (mounted && hydratedSaved.isNotEmpty && _savedAccounts.isEmpty) {
+      setState(() {
+        _savedAccounts = hydratedSaved;
+        if (!_account.loggedIn && hydratedActive != null) {
+          _account = hydratedActive;
+        }
+      });
+    }
+  }
+
   Future<void> _initAppData() async {
     try {
       final dir = await _galleryChannel.invokeMethod<String>('getAppDataDir');
@@ -464,6 +565,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               (m) => m.name == modeName,
               orElse: () => SaveFolderMode.defaultRoot,
             );
+            final bool hasAccountPrefs = decoded.containsKey('autoUseCredits') ||
+                decoded.containsKey('autoDailyCheckIn') ||
+                decoded.containsKey('autoSwitchAccount');
             if (mounted) {
               setState(() {
                 if (decoded.containsKey('maxBatchLimit')) {
@@ -527,23 +631,28 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   );
                   _guestQuotaExhausted = decoded['guestQuotaExhausted'] == true;
                 }
-                _prefsLoaded = true;
+                if (hasAccountPrefs) {
+                  _prefsLoaded = true;
+                }
               });
             }
           }
         } catch (_) {}
       }
 
+      final vault = await _loadAccountsVaultFromDisk();
+      if (vault != null) {
+        _hydrateAccountsFromVaultCache(vault);
+      }
+
       await _loadFacePresets(lastPresetId: lastPresetId);
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      _appDataLoaded = true;
+    }
   }
 
-  Future<void> _saveLocalPrefs() async {
-    final dir = _appDataDir;
-    if (dir == null) return;
-    try {
-      final prefsFile = File('$dir/app_prefs.json');
-      await prefsFile.writeAsString(jsonEncode({
+  Map<String, dynamic> _serializeLocalPrefsMap() => {
         'maxBatchLimit': _maxBatchLimit,
         'concurrency': _concurrency,
         'imageQualityMode': _imageQualityMode.name,
@@ -561,7 +670,17 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'guestQuotaUsed': _guestQuotaUsed,
         'guestQuotaLimit': _guestQuotaLimit,
         'guestQuotaExhausted': _guestQuotaExhausted,
-      }));
+      };
+
+  Future<void> _saveLocalPrefs({bool force = false}) async {
+    final dir = _appDataDir;
+    if (dir == null || (!_appDataLoaded && !force)) return;
+    try {
+      final prefsFile = File('$dir/app_prefs.json');
+      await _writeFileAtomically(
+        prefsFile,
+        jsonEncode(_serializeLocalPrefsMap()),
+      );
     } catch (_) {}
   }
 
@@ -1536,7 +1655,14 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         isActive: Boolean(token && (acc.key === activeKey || (acc.token && acc.token === token))),
         expired: Boolean(acc.expired)
       }));
-      return { active: active, saved: saved };
+      const vault = {
+        activeKey: activeKey,
+        activeToken: String(token || ''),
+        activeUser: (token && u && typeof u === 'object' && Object.keys(u).length > 0) ? u : null,
+        saved: list,
+        updatedAt: Date.now()
+      };
+      return { active: active, saved: saved, vault: vault };
     }
   """;
 
@@ -1561,6 +1687,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
               _autoSwitchAccount = decoded['autoSwitchAccount'] != false;
             }
           });
+          unawaited(_saveLocalPrefs());
         }
       }
     } catch (_) {}
@@ -1581,7 +1708,11 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     } catch (_) {}
   }
 
-  _AccountSyncResult _applySyncPayload(Map<String, dynamic> payload) {
+  _AccountSyncResult _applySyncPayload(
+    Map<String, dynamic> payload, {
+    bool persistVault = true,
+    bool allowOverwriteEmpty = false,
+  }) {
     final rawActive = payload['active'];
     final nextActive = rawActive is Map<String, dynamic>
         ? AccountInfo.fromMap(rawActive)
@@ -1600,6 +1731,21 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         }
       }
     }
+    if (persistVault && payload['vault'] is Map) {
+      final vaultMap = Map<String, dynamic>.from(payload['vault'] as Map);
+      final List incomingSaved =
+          vaultMap['saved'] is List ? (vaultMap['saved'] as List) : const [];
+      final List cachedSaved = (_accountsVaultCache?['saved'] is List)
+          ? (_accountsVaultCache!['saved'] as List)
+          : const [];
+      final bool canWrite = allowOverwriteEmpty ||
+          _vaultRestoredToWebView ||
+          incomingSaved.isNotEmpty ||
+          cachedSaved.isEmpty;
+      if (canWrite) {
+        unawaited(_saveAccountsVaultToDisk(vaultMap));
+      }
+    }
     if (mounted) {
       setState(() {
         _account = nextActive;
@@ -1610,6 +1756,289 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       });
     }
     return _AccountSyncResult(active: nextActive, saved: nextSaved);
+  }
+
+  Future<bool> _restoreAccountsVaultToWebView({
+    InAppWebViewController? controller,
+    Map<String, dynamic>? overrideVault,
+    bool forceSwitchActive = false,
+  }) async {
+    final InAppWebViewController? activeCtrl = controller ?? _webController;
+    if (activeCtrl == null) return false;
+    final Map<String, dynamic>? vault =
+        overrideVault ?? _accountsVaultCache ?? await _loadAccountsVaultFromDisk();
+    if (vault == null) {
+      _vaultRestoredToWebView = true;
+      return false;
+    }
+    final List rawSaved =
+        vault['saved'] is List ? List.from(vault['saved'] as List) : [];
+    final String activeToken = (vault['activeToken'] ?? '').toString();
+    if (rawSaved.isEmpty && activeToken.isEmpty) {
+      _vaultRestoredToWebView = true;
+      return false;
+    }
+    try {
+      const String jsBody = _accountJsHelpers +
+          r"""
+        for (let k = 0; k < 20; k++) {
+          if (getStore() || window.CommonHistory) break;
+          await sleep(250);
+        }
+        const store = getStore();
+        const claimList = getClaimList(store);
+        let list = loadSaved();
+        const incoming = (vaultData && Array.isArray(vaultData.saved)) ? vaultData.saved : [];
+        let changed = false;
+        for (const item of incoming) {
+          if (!item || !item.token) continue;
+          const k = String(item.key || accountKey(item, item.token));
+          const idx = list.findIndex((a) => a && (a.key === k || (a.token && a.token === item.token)));
+          if (idx < 0) {
+            list.push({
+              key: k,
+              token: String(item.token),
+              name: String(item.name || ''),
+              email: String(item.email || ''),
+              planName: String(item.planName || 'free'),
+              points: Number(item.points || 0) || 0,
+              freePoints: Number(item.freePoints || 0) || 0,
+              claimedPoints: Boolean(item.claimedPoints),
+              claimedDays: Number(item.claimedDays || 0) || 0,
+              canClaimPoints: Number(item.canClaimPoints || 0) || 0,
+              expired: Boolean(item.expired),
+              updatedAt: Number(item.updatedAt || Date.now()) || Date.now()
+            });
+            changed = true;
+          } else {
+            const cur = list[idx];
+            const curTs = Number(cur.updatedAt || 0) || 0;
+            const incTs = Number(item.updatedAt || 0) || 0;
+            if ((cur.expired && !item.expired) || incTs > curTs) {
+              list[idx] = Object.assign({}, cur, item, { key: k, token: String(item.token) });
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          writeSaved(list);
+        }
+
+        let token = (store && store.id_token) ||
+          (window.CommonHistory && window.CommonHistory.getItem('id_token')) ||
+          '';
+        let user = (store && store.user && Object.keys(store.user).length > 0)
+          ? store.user
+          : ((window.CommonHistory && window.CommonHistory.getItem('user')) || {});
+
+        const desiredToken = String((vaultData && vaultData.activeToken) || '');
+        if (desiredToken && (!token || forceSwitchActive)) {
+          const r = await fetchVerifyToken(desiredToken);
+          if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+            const d = r.json.data;
+            if (!d.api_token) d.api_token = desiredToken;
+            if (store && typeof store.onSignIn === 'function') {
+              store.onSignIn(r.json, 'verify_token');
+            } else if (window.CommonHistory) {
+              window.CommonHistory.setItem('id_token', d.api_token);
+              window.CommonHistory.setItem('user', d);
+            }
+            token = d.api_token;
+            user = d;
+            list = upsertSaved(list, d, d.api_token, claimList, false);
+            writeSaved(list);
+          } else if (r.status === 0 && window.CommonHistory) {
+            window.CommonHistory.setItem('id_token', desiredToken);
+            if (vaultData.activeUser && typeof vaultData.activeUser === 'object') {
+              window.CommonHistory.setItem('user', vaultData.activeUser);
+              user = vaultData.activeUser;
+            }
+            token = desiredToken;
+          }
+        }
+        return JSON.stringify(buildSyncResult(getStore(), token, user, list, claimList));
+      """;
+      final CallAsyncJavaScriptResult? res = await activeCtrl
+          .callAsyncJavaScript(
+            functionBody: jsBody,
+            arguments: {
+              'vaultData': vault,
+              'forceSwitchActive': forceSwitchActive,
+            },
+          )
+          .timeout(const Duration(seconds: 10));
+      _vaultRestoredToWebView = true;
+      if (mounted && res != null && res.error == null && res.value is String) {
+        final decoded = jsonDecode(res.value as String);
+        if (decoded is Map<String, dynamic>) {
+          _applySyncPayload(decoded, persistVault: true);
+          return true;
+        }
+      }
+    } catch (_) {
+      _vaultRestoredToWebView = true;
+    }
+    return false;
+  }
+
+  Future<Map<String, dynamic>> _exportBackupData() async {
+    try {
+      if (_webController != null) {
+        await _refreshAccountState(verifyWithServer: false);
+      }
+      final vault =
+          _accountsVaultCache ?? await _loadAccountsVaultFromDisk() ?? {};
+      final now = DateTime.now();
+      final ts =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
+      final backupObj = <String, dynamic>{
+        'format': 'faceswap_auto_backup_v1',
+        'exportedAt': now.toUtc().toIso8601String(),
+        'appVersion': '2.13',
+        'prefs': _serializeLocalPrefsMap(),
+        'accountsVault': {
+          'activeKey': (vault['activeKey'] ?? '').toString(),
+          'activeToken': (vault['activeToken'] ?? '').toString(),
+          'activeUser': vault['activeUser'],
+          'saved': vault['saved'] is List ? vault['saved'] : const [],
+        },
+      };
+      final String jsonStr =
+          const JsonEncoder.withIndent('  ').convert(backupObj);
+      final String filename = 'faceswap_backup_$ts.json';
+      final dynamic result = await _galleryChannel.invokeMethod<dynamic>(
+        'exportBackupJson',
+        {
+          'filename': filename,
+          'content': jsonStr,
+        },
+      );
+      if (result == null || (result is Map && result['cancelled'] == true)) {
+        return {'ok': false, 'cancelled': true, 'message': 'Đã hủy xuất sao lưu'};
+      }
+      final int accCount =
+          vault['saved'] is List ? (vault['saved'] as List).length : 0;
+      return {
+        'ok': true,
+        'message':
+            'Đã sao lưu $accCount tài khoản và toàn bộ cài đặt ($filename)!',
+      };
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi xuất sao lưu: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> _importBackupData() async {
+    if (_isRunning) {
+      return {
+        'ok': false,
+        'message': 'Hãy dừng tiến trình ghép ảnh trước khi khôi phục sao lưu.',
+      };
+    }
+    try {
+      final String? raw =
+          await _galleryChannel.invokeMethod<String>('importBackupJson');
+      if (raw == null || raw.trim().isEmpty) {
+        return {'ok': false, 'cancelled': true, 'message': 'Đã hủy chọn tệp'};
+      }
+      final dynamic decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        return {'ok': false, 'message': 'Tệp sao lưu không hợp lệ'};
+      }
+      final map = Map<String, dynamic>.from(decoded);
+      final rawPrefs = map['prefs'];
+      final rawVault = map['accountsVault'];
+      if (rawPrefs is! Map && rawVault is! Map) {
+        return {
+          'ok': false,
+          'message': 'Tệp này không phải bản sao lưu của FaceSwap Auto.',
+        };
+      }
+
+      if (rawPrefs is Map) {
+        final p = Map<String, dynamic>.from(rawPrefs);
+        if (mounted) {
+          setState(() {
+            if (p.containsKey('maxBatchLimit')) {
+              final v = (p['maxBatchLimit'] as num?)?.toInt();
+              if (v != null && v >= 0) _maxBatchLimit = v;
+            }
+            if (p.containsKey('concurrency')) {
+              final v = (p['concurrency'] as num?)?.toInt();
+              if (v != null && v >= 1) _concurrency = v.clamp(1, 2);
+            }
+            if (p.containsKey('imageQualityMode')) {
+              _imageQualityMode =
+                  (p['imageQualityMode'] ?? '').toString() == 'balanced'
+                      ? ImageQualityMode.balanced
+                      : ImageQualityMode.original;
+            }
+            if (p.containsKey('autoRetry')) {
+              _autoRetry = p['autoRetry'] != false;
+            }
+            if (p.containsKey('runInBackground')) {
+              _runInBackground = p['runInBackground'] != false;
+            }
+            if (p.containsKey('keepScreenOn')) {
+              _keepScreenOn = p['keepScreenOn'] != false;
+            }
+            if (p.containsKey('notifyOnDone')) {
+              _notifyOnDone = p['notifyOnDone'] != false;
+            }
+            if (p.containsKey('folderMode')) {
+              final modeName = (p['folderMode'] ?? '').toString();
+              _folderMode = SaveFolderMode.values.firstWhere(
+                (m) => m.name == modeName,
+                orElse: () => SaveFolderMode.defaultRoot,
+              );
+            }
+            if (p.containsKey('customFolderName')) {
+              _customFolderName = (p['customFolderName'] ?? '').toString();
+            }
+            if (p.containsKey('autoUseCredits')) {
+              _autoUseCredits = p['autoUseCredits'] == true;
+            }
+            if (p.containsKey('autoDailyCheckIn')) {
+              _autoDailyCheckIn = p['autoDailyCheckIn'] != false;
+            }
+            if (p.containsKey('autoSwitchAccount')) {
+              _autoSwitchAccount = p['autoSwitchAccount'] != false;
+            }
+            _prefsLoaded = true;
+          });
+        }
+        await _saveLocalPrefs(force: true);
+        await _saveAccountPrefs();
+      }
+
+      int restoredCount = 0;
+      if (rawVault is Map) {
+        final v = Map<String, dynamic>.from(rawVault);
+        restoredCount = v['saved'] is List ? (v['saved'] as List).length : 0;
+        await _saveAccountsVaultToDisk(v);
+        _hydrateAccountsFromVaultCache(v);
+        if (_webController != null) {
+          final currentUrl = await _webController!.getUrl();
+          if (currentUrl == null || !currentUrl.host.contains('aifaceswap.io')) {
+            await _loadFreshPage();
+          }
+          await _restoreAccountsVaultToWebView(
+            overrideVault: v,
+            forceSwitchActive: true,
+          );
+          await _refreshAccountState(verifyWithServer: true);
+        }
+      }
+
+      return {
+        'ok': true,
+        'message':
+            'Đã khôi phục $restoredCount tài khoản và cài đặt thành công!',
+        'sync': _AccountSyncResult(active: _account, saved: _savedAccounts),
+      };
+    } catch (e) {
+      return {'ok': false, 'message': 'Lỗi khôi phục sao lưu: $e'};
+    }
   }
 
   Future<_AccountSyncResult> _refreshAccountState({
@@ -1976,7 +2405,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       if (mounted && res != null && res.error == null && res.value is String) {
         final decoded = jsonDecode(res.value as String);
         if (decoded is Map<String, dynamic>) {
-          return _applySyncPayload(decoded);
+          _vaultRestoredToWebView = true;
+          return _applySyncPayload(decoded, allowOverwriteEmpty: true);
         }
       }
     } catch (_) {}
@@ -2017,6 +2447,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       if (!_prefsLoaded) {
         await _loadAccountPrefs();
         _prefsLoaded = true;
+      }
+      if (!_vaultRestoredToWebView) {
+        await _restoreAccountsVaultToWebView();
       }
       final String todayUtc =
           DateTime.now().toUtc().toIso8601String().substring(0, 10);
@@ -2337,6 +2770,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         """);
       } catch (_) {}
     }
+    _vaultRestoredToWebView = true;
     await _refreshAccountState(verifyWithServer: false);
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -2376,6 +2810,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         onAddGoogleAccount: _startAddGoogleAccount,
         onClaimCredits: _claimDailyCredits,
         onLogout: _logoutAccount,
+        onExportBackup: _exportBackupData,
+        onImportBackup: _importBackupData,
         onOpenWeb: () {
           setState(() {
             _isLoginWebMode = false;
@@ -2423,6 +2859,8 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         sanitizeFolder: _sanitizeFolderName,
         onCheckBatteryExempt: _isIgnoringBatteryOptimizations,
         onRequestBatteryExempt: _requestIgnoreBatteryOptimizations,
+        onExportBackup: _exportBackupData,
+        onImportBackup: _importBackupData,
         onChanged: ({
           required int maxBatchLimit,
           required int concurrency,
@@ -5503,6 +5941,8 @@ class _AccountBottomSheet extends StatefulWidget {
   final VoidCallback onAddGoogleAccount;
   final Future<Map<String, dynamic>> Function() onClaimCredits;
   final Future<void> Function() onLogout;
+  final Future<Map<String, dynamic>> Function() onExportBackup;
+  final Future<Map<String, dynamic>> Function() onImportBackup;
   final VoidCallback onOpenWeb;
   final ValueChanged<bool> onToggleAutoCredits;
   final ValueChanged<bool> onToggleAutoDailyCheckIn;
@@ -5527,6 +5967,8 @@ class _AccountBottomSheet extends StatefulWidget {
     required this.onAddGoogleAccount,
     required this.onClaimCredits,
     required this.onLogout,
+    required this.onExportBackup,
+    required this.onImportBackup,
     required this.onOpenWeb,
     required this.onToggleAutoCredits,
     required this.onToggleAutoDailyCheckIn,
@@ -5546,6 +5988,7 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
   bool _claiming = false;
   bool _refreshing = false;
   bool _checkingAll = false;
+  bool _backupBusy = false;
   bool _showAddAccountForm = false;
   String? _switchingKey;
   late AccountInfo _account;
@@ -5554,6 +5997,53 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
   late bool _autoDailyCheckIn;
   late bool _autoSwitchAccount;
   String? _errorText;
+  String? _backupMsg;
+
+  Future<void> _handleExportBackup() async {
+    if (_backupBusy) return;
+    setState(() {
+      _backupBusy = true;
+      _errorText = null;
+      _backupMsg = null;
+    });
+    final res = await widget.onExportBackup();
+    if (!mounted) return;
+    setState(() {
+      _backupBusy = false;
+      if (res['cancelled'] == true) return;
+      if (res['ok'] == true) {
+        _backupMsg = (res['message'] ?? 'Đã sao lưu thành công!').toString();
+      } else {
+        _errorText = (res['message'] ?? 'Không thể xuất sao lưu').toString();
+      }
+    });
+  }
+
+  Future<void> _handleImportBackup() async {
+    if (_backupBusy) return;
+    setState(() {
+      _backupBusy = true;
+      _errorText = null;
+      _backupMsg = null;
+    });
+    final res = await widget.onImportBackup();
+    if (!mounted) return;
+    setState(() {
+      _backupBusy = false;
+      if (res['cancelled'] == true) return;
+      if (res['ok'] == true) {
+        final sync = res['sync'];
+        if (sync is _AccountSyncResult) {
+          _account = sync.active;
+          _savedAccounts = sync.saved;
+        }
+        _backupMsg =
+            (res['message'] ?? 'Đã khôi phục sao lưu thành công!').toString();
+      } else {
+        _errorText = (res['message'] ?? 'Không thể khôi phục sao lưu').toString();
+      }
+    });
+  }
 
   @override
   void initState() {
@@ -6504,6 +6994,65 @@ class _AccountBottomSheetState extends State<_AccountBottomSheet> {
                   _buildSavedAccountsSection(),
                 ],
               ],
+              const SizedBox(height: 14),
+              const Divider(color: Colors.white12),
+              const SizedBox(height: 8),
+              const Text(
+                'Sao lưu & Khôi phục tài khoản, cài đặt',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Tự giữ nguyên khi cài đè bản cập nhật mới. Nên xuất tệp .json nếu muốn gỡ app, đổi máy hoặc đồng bộ với bản Web.',
+                style: TextStyle(color: Colors.white54, fontSize: 11),
+              ),
+              if (_backupMsg != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _backupMsg!,
+                  style: const TextStyle(
+                    color: Colors.greenAccent,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _backupBusy ? null : _handleExportBackup,
+                      icon: const Icon(Icons.upload_file, size: 17),
+                      label: const Text('Xuất sao lưu'),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: (_backupBusy || widget.isBatchRunning)
+                          ? null
+                          : _handleImportBackup,
+                      icon: const Icon(Icons.download_for_offline_outlined,
+                          size: 17),
+                      label: const Text('Khôi phục'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFA29BFE),
+                        side: const BorderSide(color: Color(0xFF6C5CE7)),
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
         ),
@@ -7726,6 +8275,8 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final String Function(String raw) sanitizeFolder;
   final Future<bool> Function() onCheckBatteryExempt;
   final Future<void> Function() onRequestBatteryExempt;
+  final Future<Map<String, dynamic>> Function() onExportBackup;
+  final Future<Map<String, dynamic>> Function() onImportBackup;
   final void Function({
     required int maxBatchLimit,
     required int concurrency,
@@ -7752,6 +8303,8 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
     required this.sanitizeFolder,
     required this.onCheckBatteryExempt,
     required this.onRequestBatteryExempt,
+    required this.onExportBackup,
+    required this.onImportBackup,
     required this.onChanged,
   });
 
@@ -7772,6 +8325,9 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   late bool _keepScreenOn;
   late bool _notifyOnDone;
   bool? _batteryExempt;
+  bool _backupBusy = false;
+  String? _backupMsg;
+  bool _backupIsError = false;
   late SaveFolderMode _folderMode;
   late final TextEditingController _folderCtrl;
 
@@ -8136,6 +8692,112 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(height: 14),
+              const Divider(color: Colors.white12),
+              const SizedBox(height: 6),
+              const Text(
+                'Sao lưu & Khôi phục tài khoản, cài đặt',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Khi cập nhật phiên bản mới, chỉ cần bấm cài đè APK (không gỡ bản cũ) để giữ nguyên tài khoản. Có thể xuất tệp .json dự phòng khi đổi máy hoặc đồng bộ Web.',
+                style: TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              if (_backupMsg != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _backupMsg!,
+                  style: TextStyle(
+                    color:
+                        _backupIsError ? Colors.redAccent : Colors.greenAccent,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _backupBusy
+                          ? null
+                          : () async {
+                              setState(() {
+                                _backupBusy = true;
+                                _backupMsg = null;
+                              });
+                              final res = await widget.onExportBackup();
+                              if (!mounted) return;
+                              setState(() {
+                                _backupBusy = false;
+                                if (res['cancelled'] == true) return;
+                                _backupIsError = res['ok'] != true;
+                                _backupMsg =
+                                    (res['message'] ?? 'Hoàn tất').toString();
+                              });
+                            },
+                      icon: const Icon(Icons.upload_file, size: 17),
+                      label: const Text('Xuất sao lưu'),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _backupBusy
+                          ? null
+                          : () async {
+                              setState(() {
+                                _backupBusy = true;
+                                _backupMsg = null;
+                              });
+                              final res = await widget.onImportBackup();
+                              if (!mounted) return;
+                              if (res['ok'] == true) {
+                                final messenger = ScaffoldMessenger.of(context);
+                                Navigator.of(context).pop();
+                                messenger
+                                  ..hideCurrentSnackBar()
+                                  ..showSnackBar(
+                                    SnackBar(
+                                      content: Text((res['message'] ??
+                                              'Đã khôi phục sao lưu!')
+                                          .toString()),
+                                      backgroundColor: Colors.green.shade700,
+                                    ),
+                                  );
+                                return;
+                              }
+                              setState(() {
+                                _backupBusy = false;
+                                if (res['cancelled'] == true) return;
+                                _backupIsError = true;
+                                _backupMsg =
+                                    (res['message'] ?? 'Không thể khôi phục')
+                                        .toString();
+                              });
+                            },
+                      icon: const Icon(Icons.download_for_offline_outlined,
+                          size: 17),
+                      label: const Text('Khôi phục'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFA29BFE),
+                        side: const BorderSide(color: Color(0xFF6C5CE7)),
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

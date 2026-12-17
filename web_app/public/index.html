@@ -12,7 +12,7 @@
       <div class="brand-badge">FS</div>
       <div>
         <h1>FaceSwap Auto</h1>
-        <p class="subtitle">Phiên bản Web v2.12 • đồng bộ với App</p>
+        <p class="subtitle">Phiên bản Web v2.13 • đồng bộ với App</p>
       </div>
     </div>
 
@@ -271,6 +271,18 @@
           />
           <div class="folder-preview">📁 output/<span id="settings-folder-preview">AIFaceSwap_Auto</span></div>
         </div>
+
+        <hr class="divider" />
+
+        <div class="field-group">
+          <label class="field-label">Sao lưu & Khôi phục tài khoản, cài đặt</label>
+          <p class="hint">Xuất/nhập tệp .json dùng chung cho cả bản App Android và Web (giữ nguyên danh sách tài khoản khi cập nhật hoặc đổi thiết bị).</p>
+          <div class="row-gap wrap">
+            <button id="btn-settings-export-backup" class="btn-secondary" type="button">📤 Xuất sao lưu (.json)</button>
+            <button id="btn-settings-import-backup" class="btn-secondary" type="button">📥 Khôi phục sao lưu</button>
+          </div>
+          <div id="settings-backup-msg" class="msg-text hidden"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -323,6 +335,17 @@
           </div>
           <input id="pref-auto-switch" type="checkbox" />
         </label>
+
+        <hr class="divider" />
+
+        <div class="field-group">
+          <label class="field-label">Sao lưu & Khôi phục (.json)</label>
+          <div class="row-gap wrap">
+            <button id="btn-acc-export-backup" class="btn-secondary" type="button">📤 Xuất sao lưu</button>
+            <button id="btn-acc-import-backup" class="btn-secondary" type="button">📥 Khôi phục</button>
+          </div>
+        </div>
+        <input id="input-backup-file" type="file" accept=".json,application/json" hidden />
       </div>
     </div>
   </div>

@@ -3308,6 +3308,122 @@ $('btn-acc-logout').onclick = async () => {
     showAccMsg(e.message);
   }
 };
+
+function showSettingsBackupMsg(text) {
+  const el = $('settings-backup-msg');
+  if (!el) return;
+  if (!text) {
+    el.classList.add('hidden');
+    el.textContent = '';
+  } else {
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+}
+
+async function exportWebBackup(sourceModal) {
+  const notify = (m) => (sourceModal === 'settings' ? showSettingsBackupMsg(m) : showAccMsg(m));
+  notify('Đang xuất bản sao lưu...');
+  try {
+    let backupObj;
+    if (isStandaloneMode) {
+      let vault = { activeKey: '', activeToken: '', activeUser: null, saved: [] };
+      if (bridgeConnected) {
+        try {
+          vault = await callBridge('EXPORT_VAULT');
+        } catch (_) {}
+      }
+      backupObj = {
+        format: 'faceswap_auto_backup_v1',
+        exportedAt: new Date().toISOString(),
+        appVersion: '2.13',
+        prefs: { ...localState.prefs },
+        accountsVault: vault,
+      };
+    } else {
+      const r = await api('/api/backup/export');
+      if (!r || !r.ok || !r.backup) {
+        throw new Error((r && r.message) || 'Không thể xuất sao lưu');
+      }
+      backupObj = r.backup;
+    }
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const filename = `faceswap_backup_${ts}.json`;
+    const blob = new Blob([JSON.stringify(backupObj, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    const accCount = Array.isArray(backupObj?.accountsVault?.saved) ? backupObj.accountsVault.saved.length : 0;
+    notify(`Đã sao lưu ${accCount} tài khoản và toàn bộ cài đặt (${filename})!`);
+  } catch (e) {
+    notify(e.message || 'Lỗi xuất sao lưu');
+  }
+}
+
+let pendingBackupImportModal = 'account';
+function triggerWebBackupImport(sourceModal) {
+  pendingBackupImportModal = sourceModal;
+  const input = $('input-backup-file');
+  if (input) {
+    input.value = '';
+    input.click();
+  }
+}
+
+async function importWebBackupFile(file) {
+  if (!file) return;
+  const notify = (m) => (pendingBackupImportModal === 'settings' ? showSettingsBackupMsg(m) : showAccMsg(m));
+  notify('Đang khôi phục bản sao lưu...');
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || (!parsed.prefs && !parsed.accountsVault)) {
+      throw new Error('Tệp này không phải bản sao lưu của FaceSwap Auto.');
+    }
+    if (isStandaloneMode) {
+      if (parsed.prefs && typeof parsed.prefs === 'object') {
+        await savePrefsPatch(parsed.prefs);
+      }
+      let accCount = 0;
+      if (parsed.accountsVault && typeof parsed.accountsVault === 'object') {
+        accCount = Array.isArray(parsed.accountsVault.saved) ? parsed.accountsVault.saved.length : 0;
+        if (bridgeConnected) {
+          const sync = await callBridge('IMPORT_VAULT', { vault: parsed.accountsVault });
+          applyLocalAccountSync(sync);
+        } else {
+          notify('Đã khôi phục cài đặt. Hãy kết nối tab aifaceswap.io rồi bấm Khôi phục lại để nạp danh sách tài khoản.');
+          return;
+        }
+      }
+      notify(`Đã khôi phục ${accCount} tài khoản và toàn bộ cài đặt!`);
+    } else {
+      const r = await api('/api/backup/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backup: parsed }),
+      });
+      notify((r && r.message) || 'Đã khôi phục sao lưu thành công!');
+    }
+  } catch (e) {
+    notify(e.message || 'Tệp sao lưu không hợp lệ');
+  }
+}
+
+$('btn-settings-export-backup').onclick = () => exportWebBackup('settings');
+$('btn-settings-import-backup').onclick = () => triggerWebBackupImport('settings');
+$('btn-acc-export-backup').onclick = () => exportWebBackup('account');
+$('btn-acc-import-backup').onclick = () => triggerWebBackupImport('account');
+$('input-backup-file').onchange = (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (f) importWebBackupFile(f);
+};
 $('form-email-login').onsubmit = async (e) => {
   e.preventDefault();
   showAccMsg('Đang đăng nhập...');

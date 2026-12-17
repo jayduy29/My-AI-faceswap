@@ -13,6 +13,7 @@
         android:label="FaceSwap Auto 20"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
+        android:allowBackup="true"
         android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"

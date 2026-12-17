@@ -60,8 +60,18 @@ jobs:
           )
           s = s.replace("<application", perms, 1)
           s = re.sub(r'android:label="[^"]*"', 'android:label="FaceSwap Auto 20"', s, count=1)
+          s = re.sub(r'\s*android:allowBackup="[^"]*"', '', s)
+          s = re.sub(r'\s*android:fullBackupContent="[^"]*"', '', s)
+          s = re.sub(r'\s*android:dataExtractionRules="[^"]*"', '', s)
+          app_attrs = (
+              '<application\n'
+              '        android:allowBackup="true"\n'
+              '        android:fullBackupContent="@xml/backup_rules"\n'
+              '        android:dataExtractionRules="@xml/data_extraction_rules"'
+          )
           if "usesCleartextTraffic" not in s:
-              s = s.replace('<application', '<application\n        android:usesCleartextTraffic="true"', 1)
+              app_attrs += '\n        android:usesCleartextTraffic="true"'
+          s = s.replace('<application', app_attrs, 1)
           if "AppFileProvider" not in s and "</application>" in s:
               provider_xml = (
                   '        <provider\n'
@@ -92,6 +102,31 @@ jobs:
                   '    <cache-path name="cache_files" path="."/>\n'
                   '    <files-path name="app_files" path="."/>\n'
                   '</paths>\n'
+              )
+          with open(os.path.join(xml_dir, "backup_rules.xml"), "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<full-backup-content>\n'
+                  '    <include domain="file" path="app_prefs.json"/>\n'
+                  '    <include domain="file" path="accounts_vault.json"/>\n'
+                  '    <include domain="file" path="face_presets/"/>\n'
+                  '</full-backup-content>\n'
+              )
+          with open(os.path.join(xml_dir, "data_extraction_rules.xml"), "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<data-extraction-rules>\n'
+                  '    <cloud-backup>\n'
+                  '        <include domain="file" path="app_prefs.json"/>\n'
+                  '        <include domain="file" path="accounts_vault.json"/>\n'
+                  '        <include domain="file" path="face_presets/"/>\n'
+                  '    </cloud-backup>\n'
+                  '    <device-transfer>\n'
+                  '        <include domain="file" path="app_prefs.json"/>\n'
+                  '        <include domain="file" path="accounts_vault.json"/>\n'
+                  '        <include domain="file" path="face_presets/"/>\n'
+                  '    </device-transfer>\n'
+                  '</data-extraction-rules>\n'
               )
 
           # 2. app/build.gradle(.kts) -> compileSdk = 35 & persistent release signing
@@ -429,6 +464,7 @@ jobs:
           kt_code = pkg_line + """
 
           import android.Manifest
+          import android.app.Activity
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
@@ -465,9 +501,14 @@ jobs:
           class MainActivity : FlutterActivity() {
               private val channelName = "com.jayduy.faceswap/gallery"
               private val permRequestCode = 9021
+              private val exportBackupRequestCode = 9026
+              private val importBackupRequestCode = 9027
               private val notifChannelId = "faceswap_batch_done"
               private val notifId = 9022
               private var pendingPermissionResult: MethodChannel.Result? = null
+              private var pendingExportBackupResult: MethodChannel.Result? = null
+              private var pendingExportBackupContent: String? = null
+              private var pendingImportBackupResult: MethodChannel.Result? = null
               @Volatile
               private var keepRunningInBackground: Boolean = false
               private val mainHandler = Handler(Looper.getMainLooper())
@@ -749,8 +790,92 @@ jobs:
                               requestReadMediaPermission(result)
                           }
 
+                          "exportBackupJson" -> {
+                              val filename = call.argument<String>("filename") ?: "faceswap_backup.json"
+                              val content = call.argument<String>("content") ?: "{}"
+                              try {
+                                  pendingExportBackupResult?.success(mapOf("cancelled" to true))
+                                  pendingExportBackupResult = result
+                                  pendingExportBackupContent = content
+                                  val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                      addCategory(Intent.CATEGORY_OPENABLE)
+                                      type = "application/json"
+                                      putExtra(Intent.EXTRA_TITLE, filename)
+                                  }
+                                  startActivityForResult(intent, exportBackupRequestCode)
+                              } catch (e: Exception) {
+                                  pendingExportBackupResult = null
+                                  pendingExportBackupContent = null
+                                  result.error("EXPORT_ERROR", e.message, null)
+                              }
+                          }
+
+                          "importBackupJson" -> {
+                              try {
+                                  pendingImportBackupResult?.success(null)
+                                  pendingImportBackupResult = result
+                                  val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                      addCategory(Intent.CATEGORY_OPENABLE)
+                                      type = "*/*"
+                                      putExtra(
+                                          Intent.EXTRA_MIME_TYPES,
+                                          arrayOf("application/json", "text/plain", "application/octet-stream")
+                                      )
+                                  }
+                                  startActivityForResult(intent, importBackupRequestCode)
+                              } catch (e: Exception) {
+                                  pendingImportBackupResult = null
+                                  result.error("IMPORT_ERROR", e.message, null)
+                              }
+                          }
+
                           else -> result.notImplemented()
                       }
+                  }
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == exportBackupRequestCode) {
+                      val res = pendingExportBackupResult
+                      val content = pendingExportBackupContent
+                      pendingExportBackupResult = null
+                      pendingExportBackupContent = null
+                      if (res == null) return
+                      val uri = data?.data
+                      if (resultCode != Activity.RESULT_OK || uri == null || content == null) {
+                          res.success(mapOf("cancelled" to true))
+                          return
+                      }
+                      Thread {
+                          try {
+                              applicationContext.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                                  out.write(content.toByteArray(Charsets.UTF_8))
+                              } ?: throw RuntimeException("Không mở được tệp để ghi")
+                              runOnUiThread { res.success(mapOf("ok" to true, "uri" to uri.toString())) }
+                          } catch (e: Exception) {
+                              runOnUiThread { res.error("EXPORT_WRITE_ERROR", e.message, null) }
+                          }
+                      }.start()
+                  } else if (requestCode == importBackupRequestCode) {
+                      val res = pendingImportBackupResult
+                      pendingImportBackupResult = null
+                      if (res == null) return
+                      val uri = data?.data
+                      if (resultCode != Activity.RESULT_OK || uri == null) {
+                          res.success(null)
+                          return
+                      }
+                      Thread {
+                          try {
+                              val text = applicationContext.contentResolver.openInputStream(uri)?.use { inp ->
+                                  inp.readBytes().toString(Charsets.UTF_8)
+                              } ?: throw RuntimeException("Không đọc được tệp sao lưu")
+                              runOnUiThread { res.success(text) }
+                          } catch (e: Exception) {
+                              runOnUiThread { res.error("IMPORT_READ_ERROR", e.message, null) }
+                          }
+                      }.start()
                   }
               }
 

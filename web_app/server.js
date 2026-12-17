@@ -18,6 +18,7 @@ const OUTPUT_DIR = path.join(ROOT_DIR, 'output', ALBUM_NAME);
 const PREFS_FILE = path.join(DATA_DIR, 'prefs.json');
 const PRESETS_FILE = path.join(PRESET_DIR, 'presets.json');
 const GUEST_QUOTA_FILE = path.join(DATA_DIR, 'guest_quota.json');
+const ACCOUNTS_VAULT_FILE = path.join(DATA_DIR, 'accounts_vault.json');
 const BROWSER_PROFILE_DIR = path.join(DATA_DIR, 'browser_profile');
 const DEFAULT_GUEST_DAILY_FREE = 3;
 
@@ -71,6 +72,8 @@ let account = {
   canClaimPoints: 0,
 };
 let savedAccounts = [];
+let accountsVaultCache = null;
+let vaultRestoredToBrowser = false;
 
 let isRunning = false;
 let cancelRequested = false;
@@ -81,6 +84,70 @@ let runProcessedCount = 0;
 let itemDurationMs = [];
 
 const sseClients = new Set();
+
+async function writeFileAtomically(targetPath, content) {
+  const tmpPath = `${targetPath}.tmp`;
+  try {
+    await fsp.writeFile(tmpPath, content, 'utf8');
+    await fsp.rename(tmpPath, targetPath);
+  } catch (_) {
+    await fsp.writeFile(targetPath, content, 'utf8');
+  }
+}
+
+async function saveAccountsVault(vault) {
+  if (!vault || typeof vault !== 'object') return;
+  accountsVaultCache = vault;
+  try {
+    await writeFileAtomically(ACCOUNTS_VAULT_FILE, JSON.stringify(vault, null, 2));
+  } catch (_) {}
+}
+
+function hydrateAccountsFromVault(vault) {
+  if (!vault || !Array.isArray(vault.saved) || vault.saved.length === 0) return;
+  const activeKey = String(vault.activeKey || '');
+  const activeToken = String(vault.activeToken || '');
+  const list = [];
+  let act = null;
+  for (const a of vault.saved) {
+    if (!a || typeof a !== 'object') continue;
+    const k = String(a.key || '');
+    const tok = String(a.token || '');
+    const isActive = Boolean(activeToken && ((activeKey && k === activeKey) || (tok && tok === activeToken)));
+    const item = {
+      key: k,
+      name: String(a.name || ''),
+      email: String(a.email || ''),
+      planName: String(a.planName || 'free') || 'free',
+      points: Number(a.points || 0) || 0,
+      freePoints: Number(a.freePoints || 0) || 0,
+      claimedPoints: Boolean(a.claimedPoints),
+      claimedDays: Number(a.claimedDays || 0) || 0,
+      canClaimPoints: Number(a.canClaimPoints || 0) || 0,
+      isActive,
+      expired: Boolean(a.expired),
+    };
+    list.push(item);
+    if (isActive && !item.expired) {
+      act = {
+        key: item.key,
+        loggedIn: true,
+        name: item.name,
+        email: item.email,
+        planName: item.planName,
+        points: item.points,
+        freePoints: item.freePoints,
+        claimedPoints: item.claimedPoints,
+        claimedDays: item.claimedDays,
+        canClaimPoints: item.canClaimPoints,
+      };
+    }
+  }
+  if (list.length > 0) {
+    savedAccounts = list;
+    if (act) account = act;
+  }
+}
 
 function ensureGuestQuotaToday() {
   const today = todayUtcStr();
@@ -110,7 +177,7 @@ function getGuestQuotaPublic() {
 }
 
 async function saveGuestQuota() {
-  await fsp.writeFile(GUEST_QUOTA_FILE, JSON.stringify(guestQuota, null, 2), 'utf8');
+  await writeFileAtomically(GUEST_QUOTA_FILE, JSON.stringify(guestQuota, null, 2));
 }
 
 function recordGuestSwapSuccess() {
@@ -138,6 +205,16 @@ function loadLocalData() {
       const raw = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
       prefs = { ...defaultPrefs, ...raw };
       prefs.concurrency = Math.max(1, Math.min(2, Number(prefs.concurrency || 1)));
+    }
+  } catch (_) {}
+
+  try {
+    if (fs.existsSync(ACCOUNTS_VAULT_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(ACCOUNTS_VAULT_FILE, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        accountsVaultCache = raw;
+        hydrateAccountsFromVault(raw);
+      }
     }
   } catch (_) {}
 
@@ -173,11 +250,11 @@ function loadLocalData() {
 }
 
 async function savePrefs() {
-  await fsp.writeFile(PREFS_FILE, JSON.stringify(prefs, null, 2), 'utf8');
+  await writeFileAtomically(PREFS_FILE, JSON.stringify(prefs, null, 2));
 }
 
 async function savePresetsFile() {
-  await fsp.writeFile(PRESETS_FILE, JSON.stringify(facePresets, null, 2), 'utf8');
+  await writeFileAtomically(PRESETS_FILE, JSON.stringify(facePresets, null, 2));
 }
 
 function sanitizeFolderName(raw) {
@@ -660,11 +737,18 @@ const ACCOUNT_JS_HELPERS = `
       isActive: Boolean(token && (acc.key === activeKey || (acc.token && acc.token === token))),
       expired: Boolean(acc.expired)
     }));
-    return { active, saved };
+    const vault = {
+      activeKey,
+      activeToken: String(token || ''),
+      activeUser: (token && user && typeof user === 'object' && Object.keys(user).length > 0) ? user : null,
+      saved: list,
+      updatedAt: Date.now()
+    };
+    return { active, saved, vault };
   }
 `;
 
-function applySyncPayload(payload) {
+function applySyncPayload(payload, { allowOverwriteEmpty = false } = {}) {
   if (!payload || typeof payload !== 'object') return;
   if (payload.active && typeof payload.active === 'object') {
     account = {
@@ -696,6 +780,14 @@ function applySyncPayload(payload) {
       expired: Boolean(a.expired),
     }));
   }
+  if (payload.vault && typeof payload.vault === 'object') {
+    const incomingSaved = Array.isArray(payload.vault.saved) ? payload.vault.saved : [];
+    const cachedSaved = (accountsVaultCache && Array.isArray(accountsVaultCache.saved)) ? accountsVaultCache.saved : [];
+    const canWrite = allowOverwriteEmpty || vaultRestoredToBrowser || incomingSaved.length > 0 || cachedSaved.length === 0;
+    if (canWrite) {
+      saveAccountsVault(payload.vault).catch(() => {});
+    }
+  }
   broadcastState();
 }
 
@@ -708,8 +800,104 @@ async function ensureOnTargetOrigin() {
   return page;
 }
 
-async function refreshAccountState({ verifyWithServer = false, targetPage = null } = {}) {
+async function restoreAccountsVaultToBrowser({ overrideVault = null, forceSwitchActive = false, targetPage = null } = {}) {
+  const vault = overrideVault || accountsVaultCache;
+  if (!vault || ((!Array.isArray(vault.saved) || vault.saved.length === 0) && !vault.activeToken)) {
+    vaultRestoredToBrowser = true;
+    return null;
+  }
   const page = targetPage || (await ensureOnTargetOrigin());
+  const payload = await page.evaluate(
+    new Function(
+      'args',
+      `return (async () => {
+        const { vaultData, forceSwitchActive } = args;
+        ${ACCOUNT_JS_HELPERS}
+        for (let k = 0; k < 20; k++) {
+          if (getStore() || window.CommonHistory) break;
+          await sleep(250);
+        }
+        const store = getStore();
+        const claimList = getClaimList(store);
+        let list = loadSaved();
+        const incoming = (vaultData && Array.isArray(vaultData.saved)) ? vaultData.saved : [];
+        let changed = false;
+        for (const item of incoming) {
+          if (!item || !item.token) continue;
+          const k = String(item.key || accountKey(item, item.token));
+          const idx = list.findIndex((a) => a && (a.key === k || (a.token && a.token === item.token)));
+          if (idx < 0) {
+            list.push({
+              key: k,
+              token: String(item.token),
+              name: String(item.name || ''),
+              email: String(item.email || ''),
+              planName: String(item.planName || 'free'),
+              points: Number(item.points || 0) || 0,
+              freePoints: Number(item.freePoints || 0) || 0,
+              claimedPoints: Boolean(item.claimedPoints),
+              claimedDays: Number(item.claimedDays || 0) || 0,
+              canClaimPoints: Number(item.canClaimPoints || 0) || 0,
+              expired: Boolean(item.expired),
+              updatedAt: Number(item.updatedAt || Date.now()) || Date.now()
+            });
+            changed = true;
+          } else {
+            const cur = list[idx];
+            if ((cur.expired && !item.expired) || (Number(item.updatedAt || 0) > Number(cur.updatedAt || 0))) {
+              list[idx] = Object.assign({}, cur, item, { key: k, token: String(item.token) });
+              changed = true;
+            }
+          }
+        }
+        if (changed) writeSaved(list);
+
+        let token = (store && store.id_token) || (window.CommonHistory && window.CommonHistory.getItem('id_token')) || '';
+        let user = (store && store.user && Object.keys(store.user).length > 0)
+          ? store.user
+          : ((window.CommonHistory && window.CommonHistory.getItem('user')) || null);
+        const desiredToken = String((vaultData && vaultData.activeToken) || '');
+        if (desiredToken && (!token || forceSwitchActive)) {
+          const r = await fetchVerifyToken(desiredToken);
+          if (r.ok && r.json && r.json.code == 200 && r.json.data) {
+            const d = r.json.data;
+            if (!d.api_token) d.api_token = desiredToken;
+            if (store && typeof store.onSignIn === 'function') {
+              store.onSignIn(r.json, 'verify_token');
+            } else if (window.CommonHistory) {
+              window.CommonHistory.setItem('id_token', d.api_token);
+              window.CommonHistory.setItem('user', d);
+            }
+            token = d.api_token;
+            user = d;
+            list = upsertSaved(list, d, d.api_token, claimList, false);
+            writeSaved(list);
+          } else if (r.status === 0 && window.CommonHistory) {
+            window.CommonHistory.setItem('id_token', desiredToken);
+            if (vaultData.activeUser && typeof vaultData.activeUser === 'object') {
+              window.CommonHistory.setItem('user', vaultData.activeUser);
+              user = vaultData.activeUser;
+            }
+            token = desiredToken;
+          }
+        }
+        return buildSyncResult(getStore(), token, user, list, claimList);
+      })();`
+    ),
+    { vaultData: vault, forceSwitchActive }
+  );
+  vaultRestoredToBrowser = true;
+  if (payload) applySyncPayload(payload);
+  return payload;
+}
+
+async function refreshAccountState({ verifyWithServer = false, targetPage = null, allowOverwriteEmpty = false } = {}) {
+  const page = targetPage || (await ensureOnTargetOrigin());
+  if (!vaultRestoredToBrowser) {
+    await restoreAccountsVaultToBrowser({ targetPage: page }).catch(() => {
+      vaultRestoredToBrowser = true;
+    });
+  }
   const payload = await page.evaluate(
     new Function(
       'verifyWithServer',
@@ -751,7 +939,7 @@ async function refreshAccountState({ verifyWithServer = false, targetPage = null
     ),
     verifyWithServer
   );
-  applySyncPayload(payload);
+  applySyncPayload(payload, { allowOverwriteEmpty });
   return payload;
 }
 
@@ -1038,7 +1226,8 @@ async function logoutAccount() {
       }
     } catch (_) {}
   });
-  await refreshAccountState({ verifyWithServer: false });
+  vaultRestoredToBrowser = true;
+  await refreshAccountState({ verifyWithServer: false, allowOverwriteEmpty: true });
 }
 
 async function removeSavedAccount(targetKey) {
@@ -1059,7 +1248,8 @@ async function removeSavedAccount(targetKey) {
     ),
     targetKey
   );
-  applySyncPayload(payload);
+  vaultRestoredToBrowser = true;
+  applySyncPayload(payload, { allowOverwriteEmpty: true });
   return payload;
 }
 
@@ -2490,6 +2680,90 @@ app.delete('/api/account/:key', async (req, res) => {
   try {
     await removeSavedAccount(decodeURIComponent(req.params.key));
     res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.get('/api/backup/export', async (_req, res) => {
+  try {
+    try {
+      if (browserPage && !browserPage.isClosed()) {
+        await refreshAccountState({ verifyWithServer: false });
+      }
+    } catch (_) {}
+    const vault = accountsVaultCache || { activeKey: '', activeToken: '', activeUser: null, saved: [] };
+    const backup = {
+      format: 'faceswap_auto_backup_v1',
+      exportedAt: new Date().toISOString(),
+      appVersion: '2.13',
+      prefs: { ...prefs },
+      accountsVault: {
+        activeKey: String(vault.activeKey || ''),
+        activeToken: String(vault.activeToken || ''),
+        activeUser: vault.activeUser || null,
+        saved: Array.isArray(vault.saved) ? vault.saved : [],
+      },
+    };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, backup });
+  } catch (e) {
+    res.status(500).json({ ok: false, message: e.message });
+  }
+});
+
+app.post('/api/backup/import', async (req, res) => {
+  if (isRunning) {
+    return res.status(409).json({ ok: false, message: 'Hãy dừng tiến trình ghép ảnh trước khi khôi phục.' });
+  }
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const backup = body.backup && typeof body.backup === 'object' ? body.backup : body;
+    const rawPrefs = backup.prefs;
+    const rawVault = backup.accountsVault;
+    if ((!rawPrefs || typeof rawPrefs !== 'object') && (!rawVault || typeof rawVault !== 'object')) {
+      return res.status(400).json({ ok: false, message: 'Tệp sao lưu không hợp lệ.' });
+    }
+    if (rawPrefs && typeof rawPrefs === 'object') {
+      if (typeof rawPrefs.maxBatchLimit === 'number' && rawPrefs.maxBatchLimit >= 0) {
+        prefs.maxBatchLimit = Math.floor(rawPrefs.maxBatchLimit);
+      }
+      if (typeof rawPrefs.concurrency === 'number' && rawPrefs.concurrency >= 1) {
+        prefs.concurrency = Math.min(2, Math.floor(rawPrefs.concurrency));
+      }
+      if (['original', 'balanced'].includes(rawPrefs.imageQualityMode)) {
+        prefs.imageQualityMode = rawPrefs.imageQualityMode;
+      }
+      if (typeof rawPrefs.autoRetry === 'boolean') prefs.autoRetry = rawPrefs.autoRetry;
+      if (typeof rawPrefs.runInBackground === 'boolean') prefs.runInBackground = rawPrefs.runInBackground;
+      if (typeof rawPrefs.keepScreenOn === 'boolean') prefs.keepScreenOn = rawPrefs.keepScreenOn;
+      if (typeof rawPrefs.notifyOnDone === 'boolean') prefs.notifyOnDone = rawPrefs.notifyOnDone;
+      if (['defaultRoot', 'byDate', 'custom'].includes(rawPrefs.folderMode)) {
+        prefs.folderMode = rawPrefs.folderMode;
+      }
+      if (typeof rawPrefs.customFolderName === 'string') {
+        prefs.customFolderName = rawPrefs.customFolderName;
+      }
+      if (typeof rawPrefs.autoUseCredits === 'boolean') prefs.autoUseCredits = rawPrefs.autoUseCredits;
+      if (typeof rawPrefs.autoDailyCheckIn === 'boolean') prefs.autoDailyCheckIn = rawPrefs.autoDailyCheckIn;
+      if (typeof rawPrefs.autoSwitchAccount === 'boolean') prefs.autoSwitchAccount = rawPrefs.autoSwitchAccount;
+      await savePrefs();
+    }
+    let restoredCount = 0;
+    if (rawVault && typeof rawVault === 'object') {
+      restoredCount = Array.isArray(rawVault.saved) ? rawVault.saved.length : 0;
+      await saveAccountsVault(rawVault);
+      hydrateAccountsFromVault(rawVault);
+      try {
+        await restoreAccountsVaultToBrowser({ overrideVault: rawVault, forceSwitchActive: true });
+        await refreshAccountState({ verifyWithServer: true });
+      } catch (_) {}
+    }
+    broadcastState();
+    res.json({
+      ok: true,
+      message: `Đã khôi phục ${restoredCount} tài khoản và toàn bộ cài đặt!`,
+    });
   } catch (e) {
     res.status(500).json({ ok: false, message: e.message });
   }
