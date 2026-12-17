@@ -688,13 +688,50 @@ jobs:
                               val filename = call.argument<String>("filename") ?: "faceswap_${System.currentTimeMillis()}.jpg"
                               val mimeType = call.argument<String>("mimeType") ?: "image/jpeg"
                               val album = call.argument<String>("album") ?: "AIFaceSwap_Auto"
+                              val forceJpeg = call.argument<Boolean>("forceJpeg") ?: false
                               if (bytes == null) {
                                   result.error("INVALID_ARGS", "bytes is null", null)
                                   return@setMethodCallHandler
                               }
                               Thread {
                                   try {
-                                      val savedPath = saveToGallery(bytes, filename, mimeType, album)
+                                      var finalBytes = bytes
+                                      var finalMime = mimeType
+                                      var finalFilename = filename
+                                      if (forceJpeg) {
+                                          val alreadyJpeg = bytes.size >= 3 &&
+                                              bytes[0] == 0xFF.toByte() &&
+                                              bytes[1] == 0xD8.toByte() &&
+                                              bytes[2] == 0xFF.toByte()
+                                          if (!alreadyJpeg) {
+                                              val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                              if (decoded != null) {
+                                                  val targetBmp = if (decoded.hasAlpha()) {
+                                                      val rgb = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+                                                      val canvas = android.graphics.Canvas(rgb)
+                                                      canvas.drawColor(android.graphics.Color.WHITE)
+                                                      canvas.drawBitmap(decoded, 0f, 0f, null)
+                                                      decoded.recycle()
+                                                      rgb
+                                                  } else {
+                                                      decoded
+                                                  }
+                                                  val baos = ByteArrayOutputStream()
+                                                  targetBmp.compress(Bitmap.CompressFormat.JPEG, 96, baos)
+                                                  targetBmp.recycle()
+                                                  val converted = baos.toByteArray()
+                                                  if (converted.isNotEmpty()) {
+                                                      finalBytes = converted
+                                                      finalMime = "image/jpeg"
+                                                      finalFilename = finalFilename.replace(Regex("\\.[^.]+$"), ".jpg")
+                                                  }
+                                              }
+                                          } else {
+                                              finalMime = "image/jpeg"
+                                              finalFilename = finalFilename.replace(Regex("\\.[^.]+$"), ".jpg")
+                                          }
+                                      }
+                                      val savedPath = saveToGallery(finalBytes, finalFilename, finalMime, album)
                                       runOnUiThread { result.success(savedPath) }
                                   } catch (e: Exception) {
                                       runOnUiThread { result.error("SAVE_ERROR", e.message, null) }

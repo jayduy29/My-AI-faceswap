@@ -33,6 +33,7 @@ const defaultPrefs = {
   maxBatchLimit: 100, // 0 = không giới hạn
   concurrency: 1, // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web báo bận)
   imageQualityMode: 'original', // original (giữ nguyên 100%) | balanced (tối đa 2048px, JPEG 92%)
+  outputFormat: 'jpg', // jpg (chuyển .webp sang .jpg 96%) | original (giữ nguyên định dạng web)
   autoRetry: true,
   runInBackground: true,
   keepScreenOn: true,
@@ -1773,8 +1774,62 @@ function buildZipBuffer(entries) {
   return Buffer.concat([...localChunks, centralDir, eocd]);
 }
 
-async function saveOutputBuffer(buf, index) {
+async function convertBufferToJpeg(buf, quality = 0.96) {
   const fmt = detectImageFormat(buf);
+  if (fmt.ext === 'jpg') {
+    return { buf, ext: 'jpg', mime: 'image/jpeg' };
+  }
+  try {
+    const page = await ensureBrowser({ headless: browserHeadless });
+    const b64In = buf.toString('base64');
+    const b64Out = await page.evaluate(
+      async ({ b64, mime, q }) => {
+        const bin = atob(b64);
+        const arr = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        const srcBlob = new Blob([arr], { type: mime || 'image/webp' });
+        const bmp = await createImageBitmap(srcBlob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        const outBlob = await new Promise((resolve) =>
+          canvas.toBlob(resolve, 'image/jpeg', q)
+        );
+        if (!outBlob || outBlob.size === 0) return null;
+        const ab = await outBlob.arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        let outBin = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          outBin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(outBin);
+      },
+      { b64: b64In, mime: fmt.mime, q: quality }
+    );
+    if (b64Out) {
+      const outBuf = Buffer.from(b64Out, 'base64');
+      if (outBuf.length > 0) {
+        return { buf: outBuf, ext: 'jpg', mime: 'image/jpeg' };
+      }
+    }
+  } catch (_) {}
+  return { buf, ext: fmt.ext, mime: fmt.mime };
+}
+
+async function saveOutputBuffer(buf, index) {
+  let outBuf = buf;
+  let fmt = detectImageFormat(buf);
+  if (prefs.outputFormat !== 'original' && fmt.ext !== 'jpg') {
+    const converted = await convertBufferToJpeg(buf, 0.96);
+    outBuf = converted.buf;
+    fmt = { ext: converted.ext, mime: converted.mime };
+  }
   const sub = effectiveSaveSubfolder();
   const targetDir = sub ? path.join(OUTPUT_DIR, sub) : OUTPUT_DIR;
   await fsp.mkdir(targetDir, { recursive: true });
@@ -1784,7 +1839,7 @@ async function saveOutputBuffer(buf, index) {
     filename = makeUniqueFilename(index, fmt.ext);
     fullPath = path.join(targetDir, filename);
   }
-  await fsp.writeFile(fullPath, buf);
+  await fsp.writeFile(fullPath, outBuf);
   const relPath = sub ? `${sub}/${filename}` : filename;
   return {
     fullPath,
@@ -2590,6 +2645,9 @@ app.post('/api/prefs', async (req, res) => {
   if (['original', 'balanced'].includes(b.imageQualityMode)) {
     prefs.imageQualityMode = b.imageQualityMode;
   }
+  if (['jpg', 'original'].includes(b.outputFormat)) {
+    prefs.outputFormat = b.outputFormat;
+  }
   if (typeof b.autoRetry === 'boolean') prefs.autoRetry = b.autoRetry;
   if (typeof b.runInBackground === 'boolean') prefs.runInBackground = b.runInBackground;
   if (typeof b.keepScreenOn === 'boolean') prefs.keepScreenOn = b.keepScreenOn;
@@ -2696,7 +2754,7 @@ app.get('/api/backup/export', async (_req, res) => {
     const backup = {
       format: 'faceswap_auto_backup_v1',
       exportedAt: new Date().toISOString(),
-      appVersion: '2.13',
+      appVersion: '2.14',
       prefs: { ...prefs },
       accountsVault: {
         activeKey: String(vault.activeKey || ''),
@@ -2733,6 +2791,9 @@ app.post('/api/backup/import', async (req, res) => {
       }
       if (['original', 'balanced'].includes(rawPrefs.imageQualityMode)) {
         prefs.imageQualityMode = rawPrefs.imageQualityMode;
+      }
+      if (['jpg', 'original'].includes(rawPrefs.outputFormat)) {
+        prefs.outputFormat = rawPrefs.outputFormat;
       }
       if (typeof rawPrefs.autoRetry === 'boolean') prefs.autoRetry = rawPrefs.autoRetry;
       if (typeof rawPrefs.runInBackground === 'boolean') prefs.runInBackground = rawPrefs.runInBackground;
@@ -2792,8 +2853,19 @@ app.get('/api/download', async (req, res) => {
   if (!rel || !resolved.startsWith(OUTPUT_DIR) || !fs.existsSync(resolved)) {
     return res.status(404).json({ error: 'Không tìm thấy ảnh' });
   }
-  const ext = path.extname(resolved).replace(/^\./, '') || 'jpg';
-  const uniqueName = makeUniqueFilename(idx, ext);
+  const origExt = (path.extname(resolved).replace(/^\./, '') || 'jpg').toLowerCase();
+  if (prefs.outputFormat !== 'original' && origExt !== 'jpg' && origExt !== 'jpeg') {
+    try {
+      const rawBuf = await fsp.readFile(resolved);
+      const conv = await convertBufferToJpeg(rawBuf, 0.96);
+      const uniqueName = makeUniqueFilename(idx, conv.ext);
+      res.setHeader('Content-Type', conv.mime);
+      res.setHeader('Content-Disposition', `attachment; filename="${uniqueName}"`);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(conv.buf);
+    } catch (_) {}
+  }
+  const uniqueName = makeUniqueFilename(idx, origExt);
   res.setHeader('Content-Disposition', `attachment; filename="${uniqueName}"`);
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(resolved);
@@ -2823,9 +2895,14 @@ app.post('/api/download-zip', async (req, res) => {
       if (!rel || !resolved.startsWith(OUTPUT_DIR) || !fs.existsSync(resolved)) {
         continue;
       }
-      const data = await fsp.readFile(resolved);
+      let data = await fsp.readFile(resolved);
       if (data.length === 0) continue;
-      const ext = path.extname(resolved).replace(/^\./, '') || 'jpg';
+      let ext = (path.extname(resolved).replace(/^\./, '') || 'jpg').toLowerCase();
+      if (prefs.outputFormat !== 'original' && ext !== 'jpg' && ext !== 'jpeg') {
+        const conv = await convertBufferToJpeg(data, 0.96);
+        data = conv.buf;
+        ext = conv.ext;
+      }
       zipEntries.push({
         name: makeUniqueFilename(i + 1, ext),
         data,

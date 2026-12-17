@@ -1,7 +1,7 @@
 name: faceswap_auto_20
 description: Auto batch face swap via aifaceswap.io WebView
 publish_to: 'none'
-version: 2.13.0+1
+version: 2.14.0+1
 
 environment:
   sdk: '>=3.2.0 <4.0.0'

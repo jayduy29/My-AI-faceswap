@@ -90,6 +90,7 @@ const localState = {
     maxBatchLimit: 100,
     concurrency: 1,
     imageQualityMode: 'original',
+    outputFormat: 'jpg',
     autoRetry: true,
     runInBackground: true,
     keepScreenOn: true,
@@ -748,8 +749,19 @@ async function runStandaloneBatch(retryErrorsOnly = false) {
         const fetched = await callBridge('FETCH_IMAGE_B64', { url });
         blob = base64ToBlob(fetched.b64, fetched.mime);
       }
+      const wantJpeg = getActiveOutputFormat() !== 'original';
+      if (wantJpeg) {
+        blob = await convertBlobToJpeg(blob, 0.96);
+      }
       const folder = effectiveLocalSubfolder();
-      const ext = (blob.type || '').includes('png') ? 'png' : 'jpg';
+      const mime = (blob.type || '').toLowerCase();
+      const ext = wantJpeg
+        ? 'jpg'
+        : mime.includes('png')
+        ? 'png'
+        : mime.includes('webp')
+        ? 'webp'
+        : 'jpg';
       const name = `faceswap_${Date.now()}_${idx + 1}.${ext}`;
       const relPath = folder ? `${folder}/${name}` : name;
       await idbPut('gallery', { relPath, name, folder, blob, mtimeMs: Date.now() });
@@ -1505,6 +1517,10 @@ function renderSettingsModal(st) {
   document.querySelectorAll('#quality-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.quality === activeQuality);
   });
+  const activeOutFmt = prefs.outputFormat === 'original' ? 'original' : 'jpg';
+  document.querySelectorAll('#output-format-chips .chip').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.outfmt === activeOutFmt);
+  });
   document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.folder === prefs.folderMode);
   });
@@ -1999,11 +2015,40 @@ function buildClientZipBlob(entries) {
   });
 }
 
+function getActiveOutputFormat() {
+  return (appState?.prefs?.outputFormat || localState.prefs.outputFormat || 'jpg') === 'original'
+    ? 'original'
+    : 'jpg';
+}
+
+async function convertBlobToJpeg(blob, quality = 0.96) {
+  if (!blob) return blob;
+  const t = (blob.type || '').toLowerCase();
+  if (t === 'image/jpeg' || t === 'image/jpg') {
+    return blob;
+  }
+  try {
+    const bmp = await createImageBitmap(blob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bmp, 0, 0);
+    bmp.close();
+    const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+    if (out && out.size > 0) return out;
+  } catch (_) {}
+  return blob;
+}
+
 async function downloadSingleResult({ url, relPath, idx = 1 }) {
+  const wantJpeg = getActiveOutputFormat() !== 'original';
   if (!isStandaloneMode && relPath) {
     const a = document.createElement('a');
     a.href = `/api/download?relPath=${encodeURIComponent(relPath)}&idx=${encodeURIComponent(idx)}&t=${Date.now()}`;
-    a.download = makeUniqueDownloadName(idx, guessExtFromName(relPath));
+    a.download = makeUniqueDownloadName(idx, wantJpeg ? 'jpg' : guessExtFromName(relPath));
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -2013,8 +2058,13 @@ async function downloadSingleResult({ url, relPath, idx = 1 }) {
   if (!url) return;
   try {
     const resp = await fetch(url);
-    const blob = await resp.blob();
-    const ext = (blob.type || '').includes('png')
+    let blob = await resp.blob();
+    if (wantJpeg) {
+      blob = await convertBlobToJpeg(blob, 0.96);
+    }
+    const ext = wantJpeg
+      ? 'jpg'
+      : (blob.type || '').includes('png')
       ? 'png'
       : (blob.type || '').includes('webp')
       ? 'webp'
@@ -2034,6 +2084,7 @@ async function downloadZipResults({ scope, relPaths = [], folder = '', btn = nul
   }
   try {
     if (isStandaloneMode) {
+      const wantJpeg = getActiveOutputFormat() !== 'original';
       const rows = await idbGetAll('gallery');
       let list = [];
       if (relPaths.length > 0) {
@@ -2056,8 +2107,9 @@ async function downloadZipResults({ scope, relPaths = [], folder = '', btn = nul
       const zipEntries = [];
       for (let i = 0; i < list.length; i++) {
         const r = list[i];
-        const bytes = new Uint8Array(await r.blob.arrayBuffer());
-        const ext = guessExtFromName(r.name);
+        const outBlob = wantJpeg ? await convertBlobToJpeg(r.blob, 0.96) : r.blob;
+        const bytes = new Uint8Array(await outBlob.arrayBuffer());
+        const ext = wantJpeg ? 'jpg' : guessExtFromName(r.name);
         zipEntries.push({
           name: makeUniqueDownloadName(i + 1, ext),
           bytes,
@@ -2107,15 +2159,29 @@ async function shareImageItems(items, btn = null) {
     btn.textContent = 'Đang chuẩn bị...';
   }
   try {
+    const wantJpeg = getActiveOutputFormat() !== 'original';
     const slice = items.slice(0, 10);
     const files = [];
     for (let i = 0; i < slice.length; i++) {
       const item = slice[i];
       const resp = await fetch(item.url);
       if (!resp.ok) continue;
-      const blob = await resp.blob();
-      const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/jpeg';
-      const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+      let blob = await resp.blob();
+      if (wantJpeg) {
+        blob = await convertBlobToJpeg(blob, 0.96);
+      }
+      const mime = wantJpeg
+        ? 'image/jpeg'
+        : blob.type && blob.type.startsWith('image/')
+        ? blob.type
+        : 'image/jpeg';
+      const ext = wantJpeg
+        ? 'jpg'
+        : mime.includes('png')
+        ? 'png'
+        : mime.includes('webp')
+        ? 'webp'
+        : 'jpg';
       const fname = makeUniqueDownloadName(item.idx || i + 1, ext);
       files.push(new File([blob], fname, { type: mime }));
     }
@@ -3217,6 +3283,9 @@ document.querySelectorAll('#concurrency-chips .chip').forEach((btn) => {
 document.querySelectorAll('#quality-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ imageQualityMode: btn.dataset.quality });
 });
+document.querySelectorAll('#output-format-chips .chip').forEach((btn) => {
+  btn.onclick = () => savePrefsPatch({ outputFormat: btn.dataset.outfmt });
+});
 document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ folderMode: btn.dataset.folder });
 });
@@ -3336,7 +3405,7 @@ async function exportWebBackup(sourceModal) {
       backupObj = {
         format: 'faceswap_auto_backup_v1',
         exportedAt: new Date().toISOString(),
-        appVersion: '2.13',
+        appVersion: '2.14',
         prefs: { ...localState.prefs },
         accountsVault: vault,
       };

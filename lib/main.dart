@@ -36,6 +36,8 @@ enum SaveFolderMode { defaultRoot, byDate, custom }
 
 enum ImageQualityMode { original, balanced }
 
+enum OutputImageFormat { jpg, original }
+
 class BatchItem {
   final File file;
   ItemStatus status;
@@ -341,6 +343,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   int _maxBatchLimit = 100; // 0 = không giới hạn
   int _concurrency = 1; // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web bận)
   ImageQualityMode _imageQualityMode = ImageQualityMode.original;
+  OutputImageFormat _outputImageFormat = OutputImageFormat.jpg;
   bool _autoRetry = true;
   bool _runInBackground = true;
   bool _keepScreenOn = true;
@@ -597,6 +600,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                       ? ImageQualityMode.balanced
                       : ImageQualityMode.original;
                 }
+                if (decoded.containsKey('outputFormat')) {
+                  final rawFmt = (decoded['outputFormat'] ?? '').toString();
+                  _outputImageFormat = rawFmt == 'original'
+                      ? OutputImageFormat.original
+                      : OutputImageFormat.jpg;
+                }
                 if (decoded.containsKey('runInBackground')) {
                   _runInBackground = decoded['runInBackground'] != false;
                 }
@@ -656,6 +665,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'maxBatchLimit': _maxBatchLimit,
         'concurrency': _concurrency,
         'imageQualityMode': _imageQualityMode.name,
+        'outputFormat': _outputImageFormat.name,
         'autoRetry': _autoRetry,
         'runInBackground': _runInBackground,
         'keepScreenOn': _keepScreenOn,
@@ -1216,7 +1226,10 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     int index, {
     String? albumOverride,
   }) async {
-    final format = _detectImageFormat(bytes);
+    final bool forceJpeg = _outputImageFormat == OutputImageFormat.jpg;
+    final detected = _detectImageFormat(bytes);
+    final format =
+        forceJpeg ? const _ImageFormat('jpg', 'image/jpeg') : detected;
     final filename = _buildUniqueFilename(index, format.ext);
     final album = albumOverride ?? _effectiveSaveAlbum();
 
@@ -1226,6 +1239,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         'filename': filename,
         'mimeType': format.mime,
         'album': album,
+        'forceJpeg': forceJpeg,
       });
       if (uri != null && uri.isNotEmpty) {
         _prependGalleryEntry(uri, filename, album);
@@ -1894,7 +1908,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       final backupObj = <String, dynamic>{
         'format': 'faceswap_auto_backup_v1',
         'exportedAt': now.toUtc().toIso8601String(),
-        'appVersion': '2.13',
+        'appVersion': '2.14',
         'prefs': _serializeLocalPrefsMap(),
         'accountsVault': {
           'activeKey': (vault['activeKey'] ?? '').toString(),
@@ -1972,6 +1986,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                   (p['imageQualityMode'] ?? '').toString() == 'balanced'
                       ? ImageQualityMode.balanced
                       : ImageQualityMode.original;
+            }
+            if (p.containsKey('outputFormat')) {
+              _outputImageFormat =
+                  (p['outputFormat'] ?? '').toString() == 'original'
+                      ? OutputImageFormat.original
+                      : OutputImageFormat.jpg;
             }
             if (p.containsKey('autoRetry')) {
               _autoRetry = p['autoRetry'] != false;
@@ -2850,6 +2870,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         maxBatchLimit: _maxBatchLimit,
         concurrency: _concurrency,
         imageQualityMode: _imageQualityMode,
+        outputImageFormat: _outputImageFormat,
         autoRetry: _autoRetry,
         runInBackground: _runInBackground,
         keepScreenOn: _keepScreenOn,
@@ -2865,6 +2886,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           required int maxBatchLimit,
           required int concurrency,
           required ImageQualityMode imageQualityMode,
+          required OutputImageFormat outputImageFormat,
           required bool autoRetry,
           required bool runInBackground,
           required bool keepScreenOn,
@@ -2876,6 +2898,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
             _maxBatchLimit = maxBatchLimit;
             _concurrency = concurrency;
             _imageQualityMode = imageQualityMode;
+            _outputImageFormat = outputImageFormat;
             _autoRetry = autoRetry;
             _runInBackground = runInBackground;
             _keepScreenOn = keepScreenOn;
@@ -8266,6 +8289,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final int maxBatchLimit;
   final int concurrency;
   final ImageQualityMode imageQualityMode;
+  final OutputImageFormat outputImageFormat;
   final bool autoRetry;
   final bool runInBackground;
   final bool keepScreenOn;
@@ -8281,6 +8305,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
     required int maxBatchLimit,
     required int concurrency,
     required ImageQualityMode imageQualityMode,
+    required OutputImageFormat outputImageFormat,
     required bool autoRetry,
     required bool runInBackground,
     required bool keepScreenOn,
@@ -8294,6 +8319,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
     required this.maxBatchLimit,
     required this.concurrency,
     required this.imageQualityMode,
+    required this.outputImageFormat,
     required this.autoRetry,
     required this.runInBackground,
     required this.keepScreenOn,
@@ -8320,6 +8346,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
   late int _maxBatchLimit;
   late int _concurrency;
   late ImageQualityMode _imageQualityMode;
+  late OutputImageFormat _outputImageFormat;
   late bool _autoRetry;
   late bool _runInBackground;
   late bool _keepScreenOn;
@@ -8337,6 +8364,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
     _maxBatchLimit = widget.maxBatchLimit;
     _concurrency = widget.concurrency.clamp(1, 2);
     _imageQualityMode = widget.imageQualityMode;
+    _outputImageFormat = widget.outputImageFormat;
     _autoRetry = widget.autoRetry;
     _runInBackground = widget.runInBackground;
     _keepScreenOn = widget.keepScreenOn;
@@ -8364,6 +8392,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
       maxBatchLimit: _maxBatchLimit,
       concurrency: _concurrency,
       imageQualityMode: _imageQualityMode,
+      outputImageFormat: _outputImageFormat,
       autoRetry: _autoRetry,
       runInBackground: _runInBackground,
       keepScreenOn: _keepScreenOn,
@@ -8492,6 +8521,43 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                     onSelected: (_) {
                       setState(
                         () => _imageQualityMode = ImageQualityMode.balanced,
+                      );
+                      _emit();
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Định dạng ảnh xuất ra',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Tự động chuyển ảnh .webp từ web sang JPEG (.jpg chất lượng 96%) để tương thích mọi thiết bị & ứng dụng.',
+                style: TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    label: const Text('JPEG (.jpg — phổ biến nhất)'),
+                    selected: _outputImageFormat == OutputImageFormat.jpg,
+                    onSelected: (_) {
+                      setState(
+                        () => _outputImageFormat = OutputImageFormat.jpg,
+                      );
+                      _emit();
+                    },
+                  ),
+                  ChoiceChip(
+                    label: const Text('Gốc từ web (.webp / .png)'),
+                    selected: _outputImageFormat == OutputImageFormat.original,
+                    onSelected: (_) {
+                      setState(
+                        () => _outputImageFormat = OutputImageFormat.original,
                       );
                       _emit();
                     },
