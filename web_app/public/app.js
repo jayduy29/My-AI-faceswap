@@ -89,6 +89,7 @@ const localState = {
   prefs: {
     maxBatchLimit: 100,
     concurrency: 1,
+    imageQualityMode: 'original',
     autoRetry: true,
     runInBackground: true,
     keepScreenOn: true,
@@ -1500,6 +1501,10 @@ function renderSettingsModal(st) {
   document.querySelectorAll('#concurrency-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.concurrency) === activeConc);
   });
+  const activeQuality = prefs.imageQualityMode === 'balanced' ? 'balanced' : 'original';
+  document.querySelectorAll('#quality-chips .chip').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.quality === activeQuality);
+  });
   document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.folder === prefs.folderMode);
   });
@@ -1612,26 +1617,69 @@ function showAccMsg(msg) {
 // ===========================================================================
 // UNIFIED ACTIONS (Standalone vs Local Server)
 // ===========================================================================
-async function compressImageFile(file, maxDim = 1280, quality = 0.82) {
+async function compressImageFile(file) {
   if (!file || !file.type || !file.type.startsWith('image/')) return file;
+  const mode =
+    (appState?.prefs?.imageQualityMode || localState.prefs.imageQualityMode || 'original') === 'balanced'
+      ? 'balanced'
+      : 'original';
+  const supportedMime =
+    file.type === 'image/jpeg' ||
+    file.type === 'image/jpg' ||
+    file.type === 'image/png' ||
+    file.type === 'image/webp';
+  const MAX_SITE_BYTES = 19 * 1024 * 1024;
+  const MAX_SITE_DIM = 8000;
+
   try {
     const bitmap = await createImageBitmap(file);
-    let { width, height } = bitmap;
-    if (width <= maxDim && height <= maxDim && file.size <= 280 * 1024) {
+    const { width, height } = bitmap;
+    const maxEdge = Math.max(width, height);
+
+    if (mode === 'original') {
+      // Giữ nguyên 100% file gốc nếu nằm trong giới hạn của aifaceswap.io (<= 8000px, <= 19MB, JPG/PNG/WebP)
+      if (supportedMime && maxEdge <= MAX_SITE_DIM && file.size <= MAX_SITE_BYTES) {
+        bitmap.close();
+        return file;
+      }
+      const scale = Math.min(1, MAX_SITE_DIM / maxEdge);
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+      bitmap.close();
+      const blob = await new Promise((resolve) =>
+        canvas.toBlob(resolve, 'image/jpeg', 0.96)
+      );
+      if (!blob || blob.size === 0) return file;
+      const baseName = (file.name || 'image').replace(/\.[^.]+$/, '');
+      return new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' });
+    }
+
+    // Chế độ Nén nhẹ (balanced): tối đa 2048px, JPEG 92%
+    const maxDim = 2048;
+    if (supportedMime && maxEdge <= maxDim && file.size <= 1500 * 1024) {
       bitmap.close();
       return file;
     }
-    const scale = Math.min(1, maxDim / Math.max(width, height));
+    const scale = Math.min(1, maxDim / maxEdge);
     const targetW = Math.max(1, Math.round(width * scale));
     const targetH = Math.max(1, Math.round(height * scale));
     const canvas = document.createElement('canvas');
     canvas.width = targetW;
     canvas.height = targetH;
     const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, targetW, targetH);
     bitmap.close();
     const blob = await new Promise((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', quality)
+      canvas.toBlob(resolve, 'image/jpeg', 0.92)
     );
     if (!blob || blob.size === 0) return file;
     const baseName = (file.name || 'image').replace(/\.[^.]+$/, '');
@@ -3165,6 +3213,9 @@ document.querySelectorAll('#limit-chips .chip').forEach((btn) => {
 });
 document.querySelectorAll('#concurrency-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ concurrency: Number(btn.dataset.concurrency) });
+});
+document.querySelectorAll('#quality-chips .chip').forEach((btn) => {
+  btn.onclick = () => savePrefsPatch({ imageQualityMode: btn.dataset.quality });
 });
 document.querySelectorAll('#folder-chips .chip').forEach((btn) => {
   btn.onclick = () => savePrefsPatch({ folderMode: btn.dataset.folder });

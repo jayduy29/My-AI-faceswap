@@ -31,6 +31,7 @@ for (const dir of [DATA_DIR, UPLOAD_DIR, PRESET_DIR, OUTPUT_DIR]) {
 const defaultPrefs = {
   maxBatchLimit: 100, // 0 = không giới hạn
   concurrency: 1, // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web báo bận)
+  imageQualityMode: 'original', // original (giữ nguyên 100%) | balanced (tối đa 2048px, JPEG 92%)
   autoRetry: true,
   runInBackground: true,
   keepScreenOn: true,
@@ -2204,7 +2205,7 @@ app.use((req, res, next) => {
   if (req.method === 'OPTIONS') return res.status(204).end();
   next();
 });
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
 app.use(express.static(path.join(ROOT_DIR, 'public')));
 app.use('/output', express.static(OUTPUT_DIR));
 
@@ -2215,7 +2216,7 @@ const storage = multer.diskStorage({
     cb(null, `${Date.now()}_${Math.random().toString(36).slice(2, 8)}${ext}`);
   },
 });
-const upload = multer({ storage });
+const upload = multer({ storage, limits: { fileSize: 25 * 1024 * 1024 } });
 
 app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -2395,6 +2396,9 @@ app.post('/api/prefs', async (req, res) => {
   }
   if (typeof b.concurrency === 'number' && b.concurrency >= 1) {
     prefs.concurrency = Math.min(2, Math.floor(b.concurrency));
+  }
+  if (['original', 'balanced'].includes(b.imageQualityMode)) {
+    prefs.imageQualityMode = b.imageQualityMode;
   }
   if (typeof b.autoRetry === 'boolean') prefs.autoRetry = b.autoRetry;
   if (typeof b.runInBackground === 'boolean') prefs.runInBackground = b.runInBackground;

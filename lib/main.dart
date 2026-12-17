@@ -34,6 +34,8 @@ enum ItemStatus { waiting, processing, done, error }
 
 enum SaveFolderMode { defaultRoot, byDate, custom }
 
+enum ImageQualityMode { original, balanced }
+
 class BatchItem {
   final File file;
   ItemStatus status;
@@ -335,6 +337,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
   String? _selectedPresetId;
   int _maxBatchLimit = 100; // 0 = không giới hạn
   int _concurrency = 1; // 1 | 2 ảnh xử lý cùng lúc (tự hạ về 1 nếu web bận)
+  ImageQualityMode _imageQualityMode = ImageQualityMode.original;
   bool _autoRetry = true;
   bool _runInBackground = true;
   bool _keepScreenOn = true;
@@ -484,6 +487,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
                 if (decoded.containsKey('autoRetry')) {
                   _autoRetry = decoded['autoRetry'] != false;
                 }
+                if (decoded.containsKey('imageQualityMode')) {
+                  final rawMode = (decoded['imageQualityMode'] ?? '').toString();
+                  _imageQualityMode = rawMode == 'balanced'
+                      ? ImageQualityMode.balanced
+                      : ImageQualityMode.original;
+                }
                 if (decoded.containsKey('runInBackground')) {
                   _runInBackground = decoded['runInBackground'] != false;
                 }
@@ -537,6 +546,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       await prefsFile.writeAsString(jsonEncode({
         'maxBatchLimit': _maxBatchLimit,
         'concurrency': _concurrency,
+        'imageQualityMode': _imageQualityMode.name,
         'autoRetry': _autoRetry,
         'runInBackground': _runInBackground,
         'keepScreenOn': _keepScreenOn,
@@ -1134,11 +1144,12 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
 
   Future<void> _pickSourceFace() async {
     if (_isRunning) return;
+    final bool useOriginal = _imageQualityMode == ImageQualityMode.original;
     final XFile? picked = await _picker.pickImage(
       source: ImageSource.gallery,
-      maxWidth: 1600,
-      maxHeight: 1600,
-      imageQuality: 88,
+      maxWidth: useOriginal ? null : 2048,
+      maxHeight: useOriginal ? null : 2048,
+      imageQuality: useOriginal ? null : 92,
     );
     if (picked != null) {
       setState(() {
@@ -1167,13 +1178,14 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
       return;
     }
 
+    final bool useOriginal = _imageQualityMode == ImageQualityMode.original;
     List<XFile> pickedList = [];
     if (remainingSlots == 1) {
       final XFile? single = await _picker.pickImage(
         source: ImageSource.gallery,
-        maxWidth: 1600,
-        maxHeight: 1600,
-        imageQuality: 88,
+        maxWidth: useOriginal ? null : 2048,
+        maxHeight: useOriginal ? null : 2048,
+        imageQuality: useOriginal ? null : 92,
       );
       if (single != null) {
         pickedList = [single];
@@ -1181,9 +1193,9 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
     } else {
       pickedList = await _picker.pickMultiImage(
         limit: remainingSlots,
-        maxWidth: 1600,
-        maxHeight: 1600,
-        imageQuality: 88,
+        maxWidth: useOriginal ? null : 2048,
+        maxHeight: useOriginal ? null : 2048,
+        imageQuality: useOriginal ? null : 92,
       );
     }
 
@@ -2401,6 +2413,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         albumName: _albumName,
         maxBatchLimit: _maxBatchLimit,
         concurrency: _concurrency,
+        imageQualityMode: _imageQualityMode,
         autoRetry: _autoRetry,
         runInBackground: _runInBackground,
         keepScreenOn: _keepScreenOn,
@@ -2413,6 +2426,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
         onChanged: ({
           required int maxBatchLimit,
           required int concurrency,
+          required ImageQualityMode imageQualityMode,
           required bool autoRetry,
           required bool runInBackground,
           required bool keepScreenOn,
@@ -2423,6 +2437,7 @@ class _WebAutoSwapScreenState extends State<WebAutoSwapScreen>
           setState(() {
             _maxBatchLimit = maxBatchLimit;
             _concurrency = concurrency;
+            _imageQualityMode = imageQualityMode;
             _autoRetry = autoRetry;
             _runInBackground = runInBackground;
             _keepScreenOn = keepScreenOn;
@@ -6563,6 +6578,7 @@ class _BeforeAfterCompareViewState extends State<_BeforeAfterCompareView> {
                     width: w,
                     height: h,
                     fit: BoxFit.contain,
+                    filterQuality: FilterQuality.high,
                   ),
                 ),
                 Positioned.fill(
@@ -6573,6 +6589,7 @@ class _BeforeAfterCompareViewState extends State<_BeforeAfterCompareView> {
                       width: w,
                       height: h,
                       fit: BoxFit.contain,
+                      filterQuality: FilterQuality.high,
                     ),
                   ),
                 ),
@@ -6731,14 +6748,14 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage>
             widget.bytes!,
             fit: BoxFit.contain,
             gaplessPlayback: true,
-            filterQuality: FilterQuality.medium,
+            filterQuality: FilterQuality.high,
           )
         : (widget.file != null
             ? Image.file(
                 widget.file!,
                 fit: BoxFit.contain,
                 gaplessPlayback: true,
-                filterQuality: FilterQuality.medium,
+                filterQuality: FilterQuality.high,
               )
             : const Center(
                 child: Text(
@@ -7699,6 +7716,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final String albumName;
   final int maxBatchLimit;
   final int concurrency;
+  final ImageQualityMode imageQualityMode;
   final bool autoRetry;
   final bool runInBackground;
   final bool keepScreenOn;
@@ -7711,6 +7729,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
   final void Function({
     required int maxBatchLimit,
     required int concurrency,
+    required ImageQualityMode imageQualityMode,
     required bool autoRetry,
     required bool runInBackground,
     required bool keepScreenOn,
@@ -7723,6 +7742,7 @@ class _BatchSettingsBottomSheet extends StatefulWidget {
     required this.albumName,
     required this.maxBatchLimit,
     required this.concurrency,
+    required this.imageQualityMode,
     required this.autoRetry,
     required this.runInBackground,
     required this.keepScreenOn,
@@ -7746,6 +7766,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
 
   late int _maxBatchLimit;
   late int _concurrency;
+  late ImageQualityMode _imageQualityMode;
   late bool _autoRetry;
   late bool _runInBackground;
   late bool _keepScreenOn;
@@ -7759,6 +7780,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
     super.initState();
     _maxBatchLimit = widget.maxBatchLimit;
     _concurrency = widget.concurrency.clamp(1, 2);
+    _imageQualityMode = widget.imageQualityMode;
     _autoRetry = widget.autoRetry;
     _runInBackground = widget.runInBackground;
     _keepScreenOn = widget.keepScreenOn;
@@ -7785,6 +7807,7 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
     widget.onChanged(
       maxBatchLimit: _maxBatchLimit,
       concurrency: _concurrency,
+      imageQualityMode: _imageQualityMode,
       autoRetry: _autoRetry,
       runInBackground: _runInBackground,
       keepScreenOn: _keepScreenOn,
@@ -7881,6 +7904,43 @@ class _BatchSettingsBottomSheetState extends State<_BatchSettingsBottomSheet> {
                     },
                   );
                 }).toList(),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                'Chất lượng ảnh đầu vào',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Mặc định giữ nguyên độ phân giải gốc 100% khi chọn ảnh để kết quả sắc nét nhất.',
+                style: TextStyle(color: Colors.white54, fontSize: 12),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Ảnh gốc 100% (nét nhất)'),
+                    selected: _imageQualityMode == ImageQualityMode.original,
+                    onSelected: (_) {
+                      setState(
+                        () => _imageQualityMode = ImageQualityMode.original,
+                      );
+                      _emit();
+                    },
+                  ),
+                  ChoiceChip(
+                    label: const Text('Nén nhẹ 2048px (tải nhanh hơn)'),
+                    selected: _imageQualityMode == ImageQualityMode.balanced,
+                    onSelected: (_) {
+                      setState(
+                        () => _imageQualityMode = ImageQualityMode.balanced,
+                      );
+                      _emit();
+                    },
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
               const Divider(color: Colors.white12),
